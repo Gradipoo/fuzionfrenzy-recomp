@@ -695,13 +695,13 @@ int main(int, char**) {
         if (show_log) {
             // stage, a 3 pt yellow bar, and the percent when there is one
             const std::string stage = Lower(progress.text);
-            ImFont* small = arena::Sans(12);
+            ImFont* stage_font = arena::Sans(12);
             ImFont* mono = arena::Mono(12);
             const ImVec2 at = ImGui::GetCursorScreenPos();
             const float row_h = arena::S(16.f);
-            const ImVec2 stage_size = small->CalcTextSizeA(small->FontSize, FLT_MAX, 0.f, stage.c_str());
+            const ImVec2 stage_size = stage_font->CalcTextSizeA(stage_font->FontSize, FLT_MAX, 0.f, stage.c_str());
             ImDrawList* list = ImGui::GetWindowDrawList();
-            list->AddText(small, small->FontSize, ImVec2(at.x, at.y + (row_h - stage_size.y) * 0.5f),
+            list->AddText(stage_font, stage_font->FontSize, ImVec2(at.x, at.y + (row_h - stage_size.y) * 0.5f),
                           ImGui::ColorConvertFloat4ToU32(arena::Ghost()), stage.c_str());
             char pct[16] = "";
             if (progress.fraction >= 0) SDL_snprintf(pct, sizeof(pct), "%d%%", int(progress.fraction * 100.0));
