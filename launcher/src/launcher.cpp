@@ -362,9 +362,15 @@ std::string Settings::Toml() const {
         << "aspect_ratio = \"" << aspect << "\"\n"
         << "ultrawide = " << (ultrawide ? "true" : "false") << "\n"
         << "join_ip = \"" << ip << "\"\n"
+#ifdef _WIN32
+        << "hdr = \"" << hdr << "\"\n"
+        << "hdr_paper_white = " << hdr_paper_white << "\n"
+        << "hdr_peak = " << hdr_peak << "\n"
+#else
         << "hdr = \"off\"\n"
         << "hdr_paper_white = 200\n"
         << "hdr_peak = 0\n"
+#endif
         << "sound = " << (sound ? "true" : "false") << "\n"
         << "scripted_pad = " << (scripted_pad ? "true" : "false") << "\n";
     return out.str();
@@ -408,8 +414,14 @@ int IntOf(const std::string& value, int fallback) {
 
 Settings Settings::Load(const fs::path& path) {
     Settings s;
+    s.Merge(path);
+    return s;
+}
+
+void Settings::Merge(const fs::path& path) {
+    Settings& s = *this;
     std::ifstream in(path);
-    if (!in) return s;
+    if (!in) return;
     std::string line;
     while (std::getline(in, line)) {
         size_t hash = line.find('#');
@@ -429,10 +441,14 @@ Settings Settings::Load(const fs::path& path) {
         else if (key == "aspect_ratio") s.aspect = ValueOf(value);
         else if (key == "ultrawide") s.ultrawide = BoolOf(value, s.ultrawide);
         else if (key == "join_ip") s.join_ip = ValueOf(value);
+        else if (key == "hdr") {
+            std::string mode = ValueOf(value);
+            if (mode == "off" || mode == "auto" || mode == "on") s.hdr = mode;
+        } else if (key == "hdr_paper_white") s.hdr_paper_white = IntOf(value, s.hdr_paper_white);
+        else if (key == "hdr_peak") s.hdr_peak = IntOf(value, s.hdr_peak);
         else if (key == "sound") s.sound = BoolOf(value, s.sound);
         else if (key == "scripted_pad") s.scripted_pad = BoolOf(value, s.scripted_pad);
     }
-    return s;
 }
 
 void Settings::Save(const fs::path& path) const {
@@ -763,6 +779,12 @@ fs::path GameBinary(const fs::path& src) {
     return src / "out/build/linux-release/FuzionFrenzy";
 #endif
 }
+
+}  // namespace
+
+fs::path GameSettingsPath(const fs::path& support) { return GameBinary(support / "src").parent_path() / "settings.toml"; }
+
+namespace {
 
 bool CopyTree(const fs::path& from, const fs::path& to, std::string& error) {
     std::error_code ec;

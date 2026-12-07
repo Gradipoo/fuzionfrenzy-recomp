@@ -26,11 +26,16 @@ struct Settings {
     std::string aspect = "auto";
     bool ultrawide = true;
     std::string join_ip;
+    std::string hdr = "off";  // off, auto, on. Only Windows has an HDR swap chain.
+    int hdr_paper_white = 200;
+    int hdr_peak = 0;  // nits, 0 is the display's own maximum
     bool sound = true;
     bool scripted_pad = false;
 
     std::string Toml() const;
     static Settings Load(const fs::path& path);
+    // Reads a settings.toml over these values. Keys it lacks keep their value.
+    void Merge(const fs::path& path);
     void Save(const fs::path& path) const;
 };
 
@@ -97,6 +102,8 @@ bool Sha1File(const fs::path& path, std::string& hex);
 DiscVerdict InspectDisc(const fs::path& path);
 std::vector<Prereq> ScanPrereqs();
 std::string InstallHint();
+// The settings.toml beside the built game. The F1 panel saves its changes there.
+fs::path GameSettingsPath(const fs::path& support);
 
 class Pipeline {
 public:
