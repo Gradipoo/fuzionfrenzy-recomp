@@ -791,13 +791,16 @@ void RunRelay(RelayJob job) {
     if (by_code) {
         if (const char* seat_env = std::getenv("FUZION_RELAY_SEAT")) prefer = std::atoi(seat_env);
     }
-    if (by_code && !client->Resolve(code, token)) {
-        PublishRelay("That code is not an open game.", nullptr);
+    const bool rejoin = prefer >= 1 && prefer <= 4;
+    if (by_code && !client->Resolve(code, token, rejoin)) {
+        if (rejoin) ShowFault("The relay could not find the match. Host a new game or join with its full link.");
+        else PublishRelay("That code is not an open game.", nullptr);
         return;
     }
     int seat = 0;
     if (!client->Join(token, &seat, prefer)) {
-        PublishRelay("Relay refused the join.", nullptr);
+        if (rejoin) ShowFault("The relay could not restore your seat. Host a new game or join with its full link.");
+        else PublishRelay("Relay refused the join.", nullptr);
         return;
     }
     char joined[80];
@@ -1179,6 +1182,16 @@ void Draw(double fps) {
     }
     MaybeJoinCode();
     if (net::RelayWantsRestart()) RelaunchMatch();
+    switch (net::RelayTakeHandshakeError()) {
+        case net::RelayHandshakeError::Restart:
+            ShowFault("The relay did not confirm the restart. Try Start again.");
+            break;
+        case net::RelayHandshakeError::Rejoin:
+            ShowFault("The relay did not start the match. Host a new game or join with its full link.");
+            break;
+        case net::RelayHandshakeError::None:
+            break;
+    }
     ImGuiIO& io = ImGui::GetIO();
 
     // the pad belongs to the game alone: no overlay window can ever act on a button the player

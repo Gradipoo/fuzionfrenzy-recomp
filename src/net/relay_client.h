@@ -3,6 +3,7 @@
 // Open and Join block for about 2 seconds. Call them from a worker, not Draw.
 #include "lockstep.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -11,6 +12,8 @@
 #endif
 
 namespace net {
+
+enum class RelayHandshakeError { None, Restart, Rejoin };
 
 class RelayClient final : public Datagram {
 public:
@@ -46,7 +49,8 @@ public:
     const std::string& Host() const { return host_; }
     uint16_t Port() const { return port_; }
     bool Restart() const { return restart_; }
-    bool Resolve(const char code[kCodeLen], uint8_t token_out[kTokenLen]);
+    RelayHandshakeError TakeHandshakeError();
+    bool Resolve(const char code[kCodeLen], uint8_t token_out[kTokenLen], bool rejoin = false);
     bool Heartbeat();
     // Own socket. -1 when nothing answered. 0 when the list is empty.
     static int List(const char* host, uint16_t port, Game* out, int cap);
@@ -68,14 +72,20 @@ public:
 private:
 #ifndef _WIN32
     bool SetSockAddr(const std::string& host, uint16_t port);
-    bool RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* extra, int extra_n);
+    bool SendPacket(const uint8_t* pkt, int n);
+    bool RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* extra, int extra_n,
+                   bool retry = false);
     void TakeRoster(const uint8_t* buf, int n);
     void TakeStart(const uint8_t* buf, int n);
     void TakeRestart();
+    bool RetryHandshake();
     int sock_ = -1;
     sockaddr_in relay_addr_{};
     uint8_t token_[kTokenLen]{};
     bool ready_ = false;
+    int preferred_seat_ = 0;
+    std::chrono::steady_clock::time_point retry_at_{};
+    std::chrono::steady_clock::time_point retry_until_{};
     std::vector<std::vector<uint8_t>> held_;
 #endif
     int roster_ = 0;
@@ -83,6 +93,7 @@ private:
     int start_mask_ = 0;
     bool started_ = false;
     bool restart_ = false;
+    RelayHandshakeError handshake_error_ = RelayHandshakeError::None;
     uint16_t port_ = 0;
     std::string host_;
     char code_[kCodeLen + 1]{};
@@ -106,6 +117,7 @@ bool RelayRequestStart();
 bool RelayHeartbeat();
 // Host asked every seat to relaunch. The notice stays set.
 bool RelayWantsRestart();
+RelayHandshakeError RelayTakeHandshakeError();
 // Code and host:port saved when the seat was armed. False before that.
 bool RelayRejoinInfo(char* code, int code_n, char* relay, int relay_n);
 int RelaySeat();

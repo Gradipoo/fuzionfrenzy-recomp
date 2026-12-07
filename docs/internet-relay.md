@@ -57,7 +57,7 @@ The hex is the 16 byte token (128 bits). The host gets Start after Open. The ser
 
 A firewall that blocks outbound UDP still stops the match. Both players still need the same width, height, and ultrawide. When those differ, the panel says the video settings do not match.
 
-Start does not begin the match in the games that have been sitting in the lobby. The host's Start sends Restart. Every seat relaunches with `--lockstep` and joins the same code again, asking for the seat it had. When that many seats are back, the relay sends Start. Each relaunched game holds its first present until that notice, so the wait itself does not move the simulation. The two save folders still have to match. `--instance 2` uses `hdd2`.
+Start does not begin the match in the games that have been sitting in the lobby. The host's Start sends Restart. The relay repeats the notice while it waits for the original seats, and removes the session after 60 seconds if they do not all return. Restarting games are hidden from the public list, but their codes still resolve. Each seat relaunches with `--lockstep` and requests its original seat. Ordinary joins and requests for seats that were not present are rejected. A repeated join from a returned endpoint gets the same reply and, once ready, the Start notice again. Each relaunched game holds its first present until Start, so the wait itself does not move the simulation. The shared token does not authenticate individual seat owners. The two save folders still have to match. `--instance 2` uses `hdd2`.
 
 ## Host online
 

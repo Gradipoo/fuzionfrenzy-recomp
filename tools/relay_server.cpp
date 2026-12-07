@@ -12,9 +12,10 @@
 //  10 List -> 10 List + count + rows. A row is the code, the name length,
 //        the name, and the seat count.
 //  11 Heartbeat + token, host only. Refreshes the list time.
-//  12 Restart + token, host only. Seats drop and rejoin. The same count
-//      starts the match. Join may add a preferred seat byte.
-// The mask bit 0 is seat 1. After Start, Join is Reject.
+//  12 Restart + token, host only. Each original seat rejoins with Join +
+//      token + seat. The relay starts when all original seats return.
+// A duplicate preferred Join from its bound endpoint repeats Joined and,
+// after restart completes, Start. The mask bit 0 is seat 1.
 // A second endpoint for a seat is dropped.
 // CodeOf matches src/net/relay_client.cpp.
 #include <array>
@@ -61,7 +62,10 @@ struct Session {
     bool started = false;
     bool listed = false;
     bool restarting = false;
-    int expect = 0;
+    sockaddr_in original[kSeats]{};
+    uint8_t reserved = 0;
+    Clock::time_point next_notice{};
+    Clock::time_point restart_deadline{};
     uint8_t start_mask = 0;
     char code[kCodeLen + 1]{};
     char name[kNameLen + 1]{};
@@ -130,7 +134,9 @@ bool CodeUsed(const std::map<Token, Session>& sessions, const char* code) {
 int CountAddr(const std::map<Token, Session>& sessions, const sockaddr_in& who) {
     int n = 0;
     for (const auto& it : sessions) {
-        if (it.second.have[0] && it.second.seat[0].sin_addr.s_addr == who.sin_addr.s_addr) n++;
+        const Session& s = it.second;
+        const sockaddr_in& host = s.restarting ? s.original[0] : s.seat[0];
+        if (host.sin_addr.s_addr == who.sin_addr.s_addr) n++;
     }
     return n;
 }
@@ -144,12 +150,20 @@ const Session* FindCode(const std::map<Token, Session>& sessions, const char* co
     return nullptr;
 }
 
-void Sweep(std::map<Token, Session>& sessions, Clock::time_point now, std::chrono::seconds idle,
+void Sweep(int sock, std::map<Token, Session>& sessions, Clock::time_point now, std::chrono::seconds idle,
            std::chrono::seconds life) {
     for (auto it = sessions.begin(); it != sessions.end();) {
-        const Session& s = it->second;
-        if (now - s.last >= idle || now - s.opened >= life) it = sessions.erase(it);
-        else ++it;
+        Session& s = it->second;
+        if (now - s.last >= idle || now - s.opened >= life || (s.restarting && now >= s.restart_deadline)) {
+            it = sessions.erase(it);
+            continue;
+        }
+        if (s.restarting && now >= s.next_notice) {
+            for (int i = 0; i < kSeats; i++)
+                if ((s.reserved & (1u << i)) && !s.have[i]) Reply(sock, s.original[i], kRestart, nullptr, 0);
+            s.next_notice = now + std::chrono::milliseconds(200);
+        }
+        ++it;
     }
 }
 
@@ -161,7 +175,7 @@ void SendList(int sock, const sockaddr_in& to, const std::map<Token, Session>& s
     const auto fresh = std::chrono::seconds(20);
     for (const auto& it : sessions) {
         const Session& s = it.second;
-        if (!s.listed || s.started || now - s.last >= fresh) continue;
+        if (!s.listed || s.started || s.restarting || now - s.last >= fresh) continue;
         int name_n = int(std::strlen(s.name));
         int row = kCodeLen + 1 + name_n + 1;
         if (n + row > int(sizeof buf) || count >= 32) break;
@@ -246,15 +260,20 @@ int main(int argc, char* argv[]) {
     std::cout << "Relay listening on port " << port << " cap " << max_sessions << " idle " << idle_sec
               << "s life " << abs_sec << "s" << std::endl;
 
+    timeval timeout{0, 200000};
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) < 0) {
+        perror("setsockopt");
+        return 1;
+    }
     std::map<Token, Session> sessions;
     uint8_t buffer[2048];
     while (true) {
         sockaddr_in client{};
         socklen_t addr_len = sizeof client;
         ssize_t len = recvfrom(sock, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&client), &addr_len);
-        if (len < 1) continue;
         const auto now = Clock::now();
-        Sweep(sessions, now, idle, life);
+        Sweep(sock, sessions, now, idle, life);
+        if (len < 1) continue;
         const uint8_t type = buffer[0];
 
         if (type == kList) {
@@ -329,48 +348,51 @@ int main(int argc, char* argv[]) {
         }
 
         if (type == kRestart) {
-            if (it == sessions.end() || FindSeat(it->second, client) != 0 || it->second.started ||
-                it->second.restarting) {
+            if (it != sessions.end() && it->second.reserved && SameEndpoint(it->second.original[0], client)) {
+                if (it->second.restarting && !it->second.have[0]) Reply(sock, client, kRestart, nullptr, 0);
+                continue;
+            }
+            if (it == sessions.end() || it->second.started || it->second.restarting || FindSeat(it->second, client) != 0) {
                 Reply(sock, client, kReject, nullptr, 0);
                 continue;
             }
-            sockaddr_in held[kSeats];
-            int held_n = 0;
-            int expect = it->second.count;
+            Session& s = it->second;
             for (int i = 0; i < kSeats; i++) {
-                if (!it->second.have[i]) continue;
-                held[held_n++] = it->second.seat[i];
-                it->second.have[i] = false;
+                if (!s.have[i]) continue;
+                s.reserved |= uint8_t(1u << i);
+                s.original[i] = s.seat[i];
+                s.have[i] = false;
+                Reply(sock, s.original[i], kRestart, nullptr, 0);
             }
-            it->second.count = 0;
-            it->second.expect = expect;
-            it->second.restarting = true;
-            it->second.last = now;
-            uint8_t note = kRestart;
-            for (int i = 0; i < held_n; i++)
-                sendto(sock, &note, 1, 0, reinterpret_cast<sockaddr*>(&held[i]), sizeof held[i]);
+            s.count = 0;
+            s.restarting = true;
+            s.last = now;
+            s.next_notice = now + std::chrono::milliseconds(200);
+            s.restart_deadline = now + std::chrono::seconds(60);
             continue;
         }
 
         if (type == kJoin) {
-            if (it == sessions.end() || it->second.started || it->second.count >= kSeats ||
-                FindSeat(it->second, client) >= 0) {
+            if (it == sessions.end()) {
                 Reply(sock, client, kReject, nullptr, 0);
                 continue;
             }
-            if (it->second.restarting && it->second.count >= it->second.expect) {
-                Reply(sock, client, kReject, nullptr, 0);
-                continue;
-            }
+            Session& s = it->second;
             int slot = -1;
-            if (it->second.restarting && len >= 1 + kToken + 1) {
-                int prefer = buffer[1 + kToken];
-                if (prefer >= 1 && prefer <= kSeats && !it->second.have[prefer - 1]) slot = prefer - 1;
-            }
-            int begin = it->second.restarting ? 0 : 1;
-            if (slot < 0) {
-                for (int i = begin; i < kSeats; i++) {
-                    if (!it->second.have[i]) {
+            int bound = FindSeat(s, client);
+            if (s.reserved && len == 2 + kToken) {
+                int wanted = int(buffer[1 + kToken]) - 1;
+                if (wanted >= 0 && wanted < kSeats && (s.reserved & (1u << wanted))) {
+                    if (bound == wanted) {
+                        Reply(sock, client, kJoined, buffer + 1 + kToken, 1);
+                        if (s.started) Reply(sock, client, kStart, &s.start_mask, 1);
+                        continue;
+                    }
+                    if (s.restarting && bound < 0 && !s.have[wanted]) slot = wanted;
+                }
+            } else if (!s.reserved && !s.started && len == 1 + kToken && bound < 0) {
+                for (int i = 1; i < kSeats; i++) {
+                    if (!s.have[i]) {
                         slot = i;
                         break;
                     }
@@ -387,18 +409,16 @@ int main(int argc, char* argv[]) {
             uint8_t seat = uint8_t(slot + 1);
             Reply(sock, client, kJoined, &seat, 1);
             SendRoster(sock, it->second);
-            if (it->second.restarting && it->second.count >= it->second.expect) {
+            if (s.restarting) {
                 uint8_t mask = 0;
                 for (int i = 0; i < kSeats; i++)
-                    if (it->second.have[i]) mask = uint8_t(mask | (1u << i));
-                it->second.started = true;
-                it->second.restarting = false;
-                it->second.start_mask = mask;
-                uint8_t buf[2] = {kStart, mask};
-                for (int i = 0; i < kSeats; i++) {
-                    if (!it->second.have[i]) continue;
-                    sendto(sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&it->second.seat[i]),
-                           sizeof it->second.seat[i]);
+                    if (s.have[i]) mask |= uint8_t(1u << i);
+                if (mask == s.reserved) {
+                    s.started = true;
+                    s.restarting = false;
+                    s.start_mask = mask;
+                    for (int i = 0; i < kSeats; i++)
+                        if (s.have[i]) Reply(sock, s.seat[i], kStart, &mask, 1);
                 }
             }
             continue;
@@ -410,7 +430,7 @@ int main(int argc, char* argv[]) {
                 continue;
             }
             int from = FindSeat(it->second, client);
-            if (from != 0 || it->second.started) {
+            if (from != 0 || it->second.started || it->second.restarting) {
                 Reply(sock, client, kReject, nullptr, 0);
                 continue;
             }

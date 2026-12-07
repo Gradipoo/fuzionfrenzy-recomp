@@ -492,27 +492,53 @@ def join_at(sock, port, token, seat):
 def test_restart():
     port = free_port()
     proc = start_server(port, 8, 900, 10800)
-    host = guest = back_h = back_g = None
+    host = guest = back_h = back_g = newcomer = None
     try:
         host = udp()
         guest = udp()
         token = open_session(host, port)
-        if token is None or join_session(guest, port, token) is None:
+        if token is None or join_session(guest, port, token) != bytes([TYPE_JOINED, 2]):
             print("FAIL: restart setup")
             sys.exit(1)
-        recv(host, 0.2)
-        host.sendto(bytes([TYPE_RESTART]) + token, ("127.0.0.1", port))
-        if next_packet(host, 2.0) != bytes([TYPE_RESTART]) or next_packet(guest, 2.0) != bytes([TYPE_RESTART]):
+        restart = bytes([TYPE_RESTART])
+        host.sendto(restart + token, ("127.0.0.1", port))
+        if next_packet(host, 2.0) != restart or next_packet(guest, 2.0) != restart:
             print("FAIL: restart notice")
             sys.exit(1)
-        print("PASS: restart notice")
+
+        newcomer = udp()
+        reject = bytes([TYPE_REJECT])
+        if join_session(newcomer, port, token) != reject:
+            print("FAIL: ordinary join was not rejected during restart")
+            sys.exit(1)
+        if join_at(newcomer, port, token, 3) != reject:
+            print("FAIL: join for an unreserved seat was not rejected during restart")
+            sys.exit(1)
+
         back_h = udp()
-        back_g = udp()
-        if join_at(back_h, port, token, 1) != bytes([TYPE_JOINED, 1]):
+        host_joined = bytes([TYPE_JOINED, 1])
+        if join_at(back_h, port, token, 1) != host_joined:
             print("FAIL: host did not get seat 1 back")
             sys.exit(1)
-        joined = join_at(back_g, port, token, 2)
-        if joined != bytes([TYPE_JOINED, 2]):
+        if join_at(back_h, port, token, 1) != host_joined:
+            print("FAIL: repeated host join did not get seat 1 back")
+            sys.exit(1)
+        if join_at(newcomer, port, token, 1) != reject:
+            print("FAIL: another endpoint was not rejected for a claimed seat")
+            sys.exit(1)
+        if next_packet(back_h, 0.2) is not None:
+            print("FAIL: host received a packet before the guest rejoined")
+            sys.exit(1)
+
+        # Ignore the guest's first notice and wait for a retry before rejoining.
+        if next_packet(guest, 2.0) != restart:
+            print("FAIL: repeated guest restart notice")
+            sys.exit(1)
+        print("PASS: restart retries notices and reserves the original seats")
+
+        back_g = udp()
+        guest_joined = bytes([TYPE_JOINED, 2])
+        if join_at(back_g, port, token, 2) != guest_joined:
             print("FAIL: guest did not get seat 2 back")
             sys.exit(1)
         notice = bytes([TYPE_START, 0x03])
@@ -520,9 +546,18 @@ def test_restart():
             print("FAIL: restart did not start the match")
             sys.exit(1)
         print("PASS: restart starts when both rejoin")
+
+        # Ignore the guest's first start notice and repeat the preferred join.
+        if join_at(back_g, port, token, 2) != guest_joined or next_packet(back_g, 2.0) != notice:
+            print("FAIL: repeated guest join did not recover the start notice")
+            sys.exit(1)
+        if join_at(newcomer, port, token, 2) != reject:
+            print("FAIL: another endpoint was not rejected after restart")
+            sys.exit(1)
+        print("PASS: repeated join recovers the start notice")
     finally:
         stop_server(proc)
-        for sock in (host, guest, back_h, back_g):
+        for sock in (host, guest, back_h, back_g, newcomer):
             if sock is not None:
                 sock.close()
 
