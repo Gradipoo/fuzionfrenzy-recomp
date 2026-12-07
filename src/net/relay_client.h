@@ -7,9 +7,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#ifndef _WIN32
-#include <netinet/in.h>
-#endif
 
 namespace net {
 
@@ -70,7 +67,6 @@ public:
     bool Recv(std::vector<std::vector<uint8_t>>& out) override;
 
 private:
-#ifndef _WIN32
     bool SetSockAddr(const std::string& host, uint16_t port);
     bool SendPacket(const uint8_t* pkt, int n);
     bool RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* extra, int extra_n,
@@ -79,15 +75,16 @@ private:
     void TakeStart(const uint8_t* buf, int n);
     void TakeRestart();
     bool RetryHandshake();
-    int sock_ = -1;
-    sockaddr_in relay_addr_{};
+    intptr_t sock_ = -1;
+    // Network byte order, as in sockaddr_in.
+    uint32_t relay_ip_ = 0;
+    uint16_t relay_port_be_ = 0;
     uint8_t token_[kTokenLen]{};
     bool ready_ = false;
     int preferred_seat_ = 0;
     std::chrono::steady_clock::time_point retry_at_{};
     std::chrono::steady_clock::time_point retry_until_{};
     std::vector<std::vector<uint8_t>> held_;
-#endif
     int roster_ = 0;
     int fail_ = 1;
     int start_mask_ = 0;
