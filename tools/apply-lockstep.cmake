@@ -335,3 +335,18 @@ if(EXISTS "${SDK}/runtime/gpu/shaders.cpp" AND EXISTS "${_stage}")
         message(STATUS "applied patches/sdk-ff-stage.patch")
     endif()
 endif()
+
+# Fixed step mixes on the present thread. Play those samples instead of silence.
+set(_fixed_audio "${REPO}/patches/sdk-lockstep-fixed-audio.patch")
+if(EXISTS "${SDK}/runtime/xdk/dsound.cpp" AND EXISTS "${_fixed_audio}")
+    file(READ "${SDK}/runtime/xdk/dsound.cpp" _fixed_audio_src)
+    if(NOT _fixed_audio_src MATCHES "XBE_FIXED_AUDIO")
+        xbe_ensure_git()
+        execute_process(COMMAND "${GIT_EXE}" -C "${SDK}" apply --whitespace=nowarn "${_fixed_audio}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "patches/sdk-lockstep-fixed-audio.patch failed (${_rc})")
+        endif()
+        message(STATUS "applied patches/sdk-lockstep-fixed-audio.patch")
+    endif()
+endif()
