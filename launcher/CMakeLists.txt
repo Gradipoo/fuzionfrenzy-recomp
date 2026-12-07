@@ -69,6 +69,7 @@ target_link_libraries(launcher_imgui PRIVATE SDL3::SDL3-static)
 
 add_executable(RingHostLauncher
     src/main.cpp
+    src/arena.cpp
     src/launcher.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/kernel/crypto.cpp)
 target_include_directories(RingHostLauncher PRIVATE
@@ -77,8 +78,8 @@ target_include_directories(RingHostLauncher PRIVATE
 target_link_libraries(RingHostLauncher PRIVATE launcher_imgui SDL3::SDL3-static)
 
 if(WIN32)
-    # SHGetKnownFolderPath and CoInitializeEx.
-    target_link_libraries(RingHostLauncher PRIVATE shell32 ole32)
+    # SHGetKnownFolderPath, CoInitializeEx, and the dark title bar.
+    target_link_libraries(RingHostLauncher PRIVATE shell32 ole32 dwmapi)
 endif()
 
 if(UNIX AND NOT APPLE)
