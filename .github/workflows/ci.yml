@@ -159,14 +159,17 @@ jobs:
       - name: Clang for the math digest
         shell: pwsh
         run: |
+          # Visual Studio's own clang first. Its STL refuses an older standalone LLVM
+          # (MSVC 14.52 wants Clang 22; the image's LLVM is 20).
           $candidates = @(
-            "${env:ProgramFiles}\LLVM\bin",
             "${env:ProgramFiles}\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin",
-            "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin"
+            "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "${env:ProgramFiles}\LLVM\bin"
           )
           $found = $false
           foreach ($c in $candidates) {
             if (Test-Path "$c\clang.exe") {
+              & "$c\clang.exe" --version | Select-Object -First 1 | Out-Host
               Add-Content -Path $env:GITHUB_PATH -Value $c
               $found = $true
               break
