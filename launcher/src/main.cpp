@@ -92,6 +92,14 @@ const int kRenderSteps[] = {50, 75, 100, 125, 150, 200};
 const char* kAspects[] = {"auto", "4:3", "16:9", "16:10", "21:9", "32:9"};
 const int kAniso[] = {0, 2, 4, 8, 16};
 
+#ifdef _WIN32
+// The F1 panel's HDR modes and ranges (src/common/overlay.cpp): paper white 80 to 480 nits,
+// peak 0 (the display's own figure) or 100 to 2000 nits.
+const char* kHdrModes[] = {"off", "auto", "on"};
+const int kPaperWhite[] = {100, 200, 300, 400};
+const int kPeaks[] = {0, 400, 600, 1000, 1500, 2000};
+#endif
+
 void OnDialog(void* userdata, const char* const* filelist, int) {
     auto* result = static_cast<DialogResult*>(userdata);
     std::string path;
@@ -188,6 +196,9 @@ int main(int, char**) {
     const rh::fs::path settings_file = support / "launcher-settings.toml";
 
     rh::Settings settings = rh::Settings::Load(settings_file);
+    // The F1 panel saves to the game's own settings.toml. Read it last so those changes win,
+    // as the Mac launcher does.
+    settings.Merge(rh::GameSettingsPath(support));
     std::string disc_path = ReadTrimmed(disc_file);
     rh::DiscVerdict verdict;
     std::vector<rh::Prereq> prereqs = rh::ScanPrereqs();
@@ -508,8 +519,53 @@ int main(int, char**) {
                     }
                 }
 
-                GroupLabel("not on this mac");
+#ifdef _WIN32
+                GroupLabel("hdr");
+                for (const char* mode : kHdrModes) {
+                    char id[16];
+                    SDL_snprintf(id, sizeof(id), "hdr-%s", mode);
+                    if (Choice(id, mode, settings.hdr == mode)) {
+                        settings.hdr = mode;
+                        save_settings();
+                    }
+                }
+                Note("Auto uses HDR when the display is in HDR mode. On asks for it anyway. Off keeps the picture as it always was.");
+
+                ImGui::BeginDisabled(settings.hdr == "off");
+                GroupLabel("paper white");
+                for (int nits : kPaperWhite) {
+                    char label[32];
+                    char id[32];
+                    SDL_snprintf(label, sizeof(label), "%d nits", nits);
+                    SDL_snprintf(id, sizeof(id), "paper-%d", nits);
+                    if (Choice(id, label, settings.hdr_paper_white == nits)) {
+                        settings.hdr_paper_white = nits;
+                        save_settings();
+                    }
+                }
+                Note("How bright the game's white is. Raise it if the picture looks dim next to the desktop. "
+                     "F1 in the game sets it in steps of 10.");
+
+                GroupLabel("peak");
+                for (int nits : kPeaks) {
+                    char label[32];
+                    char id[32];
+                    if (nits == 0) SDL_snprintf(label, sizeof(label), "display maximum");
+                    else SDL_snprintf(label, sizeof(label), "%d nits", nits);
+                    SDL_snprintf(id, sizeof(id), "peak-%d", nits);
+                    if (Choice(id, label, settings.hdr_peak == nits)) {
+                        settings.hdr_peak = nits;
+                        save_settings();
+                    }
+                }
+                ImGui::EndDisabled();
+
+                GroupLabel("movies");
+                Note("The disc's movies are 640×480. There is no 4K movie option.");
+#else
+                GroupLabel("not on linux");
                 Note("HDR is a Windows setting and stays off. The disc's movies are 640×480. There is no 4K movie option.");
+#endif
             } else if (page == Page::Sound) {
                 GroupLabel("sound");
                 if (Choice("sound-on", "on", settings.sound)) {
