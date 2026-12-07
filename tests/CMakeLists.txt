@@ -34,6 +34,7 @@ endif()
 if(WIN32)
     target_link_libraries(test_lockstep PRIVATE ws2_32)
     target_link_libraries(test_relay_client PRIVATE ws2_32)
+    target_link_libraries(test_port_map PRIVATE ws2_32 iphlpapi)
 endif()
 
 xbe_test(test_scenes test_scenes.cpp)

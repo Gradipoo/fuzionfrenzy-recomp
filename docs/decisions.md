@@ -494,3 +494,9 @@ which player owns a seat. The user ran the relay loopback reproduction and
 regression suite outside the agent sandbox: both passed. Those tests exercise
 the relay server, not the game client or an end-to-end match. The rejoin wait
 still requires a new lobby or exit after an error.
+
+## 2026-12-06: Windows relay client and Host online
+
+America/Los_Angeles. The relay client, `relay_server`, and Host online (router mapping and `relay_guard`) now build on Windows. The client and server use Winsock with UDP connection reset reports turned off. The Windows Start relaunch is a new process, so the guard follows a named mutex that every host process holds, not a pid, and gives the relaunched game 15 seconds to take it. Verified: Linux builds and tests, a MinGW cross build of the client, server, guard, and tests, and `test_relay_client` in the Windows CI job. Not verified: a Windows game build, a real router, or a Windows host relaunch.
+
+Reopen if the guard stops a relay during a Windows relaunch, or if the firewall prompt blocks Host online in practice.

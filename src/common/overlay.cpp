@@ -850,7 +850,6 @@ void StartMatch() {
     }).detach();
 }
 
-#if !defined(_WIN32)
 void RunHostOnline(RelayJob job) {
     char dir[1024];
     std::snprintf(dir, sizeof dir, "%s", app::ExeDir().string().c_str());
@@ -907,7 +906,6 @@ void StartHostOnline(bool listed, const char* name) {
         g_relay_busy.store(0, std::memory_order_release);
     }).detach();
 }
-#endif
 
 void StartRelay(int seat, const char* addr, const char* link, bool listed, const char* name) {
     int idle = 0;
@@ -1001,10 +999,8 @@ void DrawInternet() {
         char packed[kRelayAddr + 2];
         std::snprintf(packed, sizeof packed, "%c%s", g_link_only ? 'P' : 'H', field);
         if (ImGui::Button("Host")) app::PostRelay(1, packed, g_name_edit);
-#if !defined(_WIN32)
         ImGui::SameLine();
         if (ImGui::Button("Host online")) app::PostRelay(7, packed, g_name_edit);
-#endif
         ImGui::SameLine();
         if (ImGui::Button("Join")) app::PostRelay(2, field, g_link_edit);
         if (g_relay_seat.load(std::memory_order_relaxed) == 1) {
@@ -1017,9 +1013,7 @@ void DrawInternet() {
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Refresh")) app::PostRelay(5, field, nullptr);
-#if !defined(_WIN32)
         Note("Host online starts a relay on this machine. The other player pastes the full link.");
-#endif
         char players[32];
         std::snprintf(players, sizeof players, "Players %d of 4.", net::RelayCount());
         Note(players);
@@ -1135,18 +1129,19 @@ void DrawSettings() {
 void RelayFault(const char* status) { ShowFault(status); }
 
 void RelaunchMatch() {
-#if !defined(_WIN32)
     char code[8];
     char relay[80];
     char seat[8];
     if (!net::RelayRejoinInfo(code, int(sizeof code), relay, int(sizeof relay))) return;
     std::snprintf(seat, sizeof seat, "%d", net::RelaySeat());
+#if defined(_WIN32)
+    _putenv_s("FUZION_RELAY_SEAT", seat);
+    _putenv_s("FUZION_RELAY_REJOIN", "1");
+#else
     setenv("FUZION_RELAY_SEAT", seat, 1);
     setenv("FUZION_RELAY_REJOIN", "1", 1);
-    app::RestartOnline(code, relay[0] ? relay : nullptr);
-#else
-    PublishRelay("Could not restart the match.", nullptr);
 #endif
+    if (!app::RestartOnline(code, relay[0] ? relay : nullptr)) PublishRelay("Could not restart the match.", nullptr);
 }
 
 void RelayAction(int action, const char* addr, const char* link) {
@@ -1155,13 +1150,9 @@ void RelayAction(int action, const char* addr, const char* link) {
     else if (action == 6) {
         if (!app::RestartOnline(link, nullptr)) PublishRelay("Could not restart the game.", nullptr);
     } else if (action == 7) {
-#if defined(_WIN32)
-        PublishRelay("Internet play is not available.", nullptr);
-#else
         bool listed = true;
         if (addr && (addr[0] == 'H' || addr[0] == 'P')) listed = addr[0] == 'H';
         StartHostOnline(listed, link);
-#endif
     } else if (action == 1) {
         bool listed = true;
         if (addr && (addr[0] == 'H' || addr[0] == 'P')) {

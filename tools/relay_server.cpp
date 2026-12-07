@@ -26,12 +26,45 @@
 #include <map>
 #include <random>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 namespace {
+
+#if defined(_WIN32)
+using Sock = SOCKET;
+using SockLen = int;
+bool BadSock(Sock s) { return s == INVALID_SOCKET; }
+void Perror(const char* what) { std::cerr << what << ": error " << WSAGetLastError() << "\n"; }
+#else
+using Sock = int;
+using SockLen = socklen_t;
+bool BadSock(Sock s) { return s < 0; }
+void Perror(const char* what) { perror(what); }
+#endif
+
+void SendTo(Sock sock, const void* data, size_t n, const sockaddr_in& to) {
+    sendto(sock, static_cast<const char*>(data), int(n), 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+}
 
 constexpr uint8_t kOpen = 1;
 constexpr uint8_t kJoin = 2;
@@ -77,14 +110,14 @@ bool SameEndpoint(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
-void Reply(int sock, const sockaddr_in& to, uint8_t type, const uint8_t* extra, int n) {
+void Reply(Sock sock, const sockaddr_in& to, uint8_t type, const uint8_t* extra, int n) {
     uint8_t buf[1 + kToken];
     buf[0] = type;
     if (n > 0 && extra) std::memcpy(buf + 1, extra, size_t(n));
-    sendto(sock, buf, size_t(1 + n), 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+    SendTo(sock, buf, size_t(1 + n), to);
 }
 
-void SendRoster(int sock, const Session& session) {
+void SendRoster(Sock sock, const Session& session) {
     uint8_t buf[2 + kSeats];
     buf[0] = kRoster;
     buf[1] = uint8_t(session.count);
@@ -95,7 +128,7 @@ void SendRoster(int sock, const Session& session) {
     }
     for (int i = 0; i < kSeats; i++) {
         if (!session.have[i]) continue;
-        sendto(sock, buf, size_t(n), 0, reinterpret_cast<const sockaddr*>(&session.seat[i]), sizeof session.seat[i]);
+        SendTo(sock, buf, size_t(n), session.seat[i]);
     }
 }
 
@@ -150,7 +183,7 @@ const Session* FindCode(const std::map<Token, Session>& sessions, const char* co
     return nullptr;
 }
 
-void Sweep(int sock, std::map<Token, Session>& sessions, Clock::time_point now, std::chrono::seconds idle,
+void Sweep(Sock sock, std::map<Token, Session>& sessions, Clock::time_point now, std::chrono::seconds idle,
            std::chrono::seconds life) {
     for (auto it = sessions.begin(); it != sessions.end();) {
         Session& s = it->second;
@@ -167,7 +200,7 @@ void Sweep(int sock, std::map<Token, Session>& sessions, Clock::time_point now, 
     }
 }
 
-void SendList(int sock, const sockaddr_in& to, const std::map<Token, Session>& sessions, Clock::time_point now) {
+void SendList(Sock sock, const sockaddr_in& to, const std::map<Token, Session>& sessions, Clock::time_point now) {
     uint8_t buf[1200];
     buf[0] = kList;
     int n = 2;
@@ -188,7 +221,7 @@ void SendList(int sock, const sockaddr_in& to, const std::map<Token, Session>& s
         count++;
     }
     buf[1] = uint8_t(count);
-    sendto(sock, buf, size_t(n), 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
+    SendTo(sock, buf, size_t(n), to);
 }
 
 bool TakeName(const uint8_t* buffer, int len, Session& session) {
@@ -227,27 +260,40 @@ int main(int argc, char* argv[]) {
     const auto idle = std::chrono::seconds(idle_sec);
     const auto life = std::chrono::seconds(abs_sec);
 
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        perror("socket");
+#if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::cerr << "relay: Winsock did not start\n";
         return 1;
     }
+#endif
+    Sock sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (BadSock(sock)) {
+        Perror("socket");
+        return 1;
+    }
+#if defined(_WIN32)
+    // A client that went away must not fail the next recvfrom with WSAECONNRESET.
+    BOOL no_reset = FALSE;
+    DWORD ioctl_bytes = 0;
+    WSAIoctl(sock, SIO_UDP_CONNRESET, &no_reset, sizeof no_reset, nullptr, 0, &ioctl_bytes, nullptr, nullptr);
+#endif
 
     sockaddr_in server_addr{};
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
     server_addr.sin_port = htons(uint16_t(port));
     if (bind(sock, reinterpret_cast<sockaddr*>(&server_addr), sizeof server_addr) < 0) {
-        perror("bind");
+        Perror("bind");
         return 1;
     }
 
     // Port 0 asks the stack for a free port. Any other argument stays what the caller passed.
     if (port == 0) {
         sockaddr_in bound{};
-        socklen_t bound_len = sizeof bound;
+        SockLen bound_len = sizeof bound;
         if (getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0) {
-            perror("getsockname");
+            Perror("getsockname");
             return 1;
         }
         port = ntohs(bound.sin_port);
@@ -260,17 +306,22 @@ int main(int argc, char* argv[]) {
     std::cout << "Relay listening on port " << port << " cap " << max_sessions << " idle " << idle_sec
               << "s life " << abs_sec << "s" << std::endl;
 
+#if defined(_WIN32)
+    DWORD timeout = 200;
+#else
     timeval timeout{0, 200000};
-    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) < 0) {
-        perror("setsockopt");
+#endif
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout) < 0) {
+        Perror("setsockopt");
         return 1;
     }
     std::map<Token, Session> sessions;
     uint8_t buffer[2048];
     while (true) {
         sockaddr_in client{};
-        socklen_t addr_len = sizeof client;
-        ssize_t len = recvfrom(sock, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&client), &addr_len);
+        SockLen addr_len = sizeof client;
+        int len = int(recvfrom(sock, reinterpret_cast<char*>(buffer), int(sizeof buffer), 0,
+                               reinterpret_cast<sockaddr*>(&client), &addr_len));
         const auto now = Clock::now();
         Sweep(sock, sessions, now, idle, life);
         if (len < 1) continue;
@@ -443,8 +494,7 @@ int main(int argc, char* argv[]) {
             uint8_t buf[2] = {kStart, mask};
             for (int i = 0; i < kSeats; i++) {
                 if (!it->second.have[i]) continue;
-                sendto(sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&it->second.seat[i]),
-                       sizeof it->second.seat[i]);
+                SendTo(sock, buf, sizeof buf, it->second.seat[i]);
             }
             continue;
         }
@@ -460,8 +510,7 @@ int main(int argc, char* argv[]) {
         for (int i = 0; i < kSeats; i++) {
             if (i == from || !session.have[i]) continue;
             if (session.started && (session.start_mask & (1u << i)) == 0) continue;
-            sendto(sock, payload, size_t(payload_n), 0, reinterpret_cast<sockaddr*>(&session.seat[i]),
-                   sizeof session.seat[i]);
+            SendTo(sock, payload, size_t(payload_n), session.seat[i]);
         }
     }
 }
