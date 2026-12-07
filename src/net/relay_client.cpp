@@ -1,5 +1,6 @@
 #include "relay_client.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -41,27 +42,21 @@ void NoteStartLocked() {
 }  // namespace net
 
 #if defined(_WIN32)
-
-namespace net {
-
-RelayClient::RelayClient(Config) {}
-RelayClient::~RelayClient() {}
-bool RelayClient::Open(uint8_t*) { return false; }
-bool RelayClient::OpenMatch(const OpenInfo&, uint8_t*, char*) { return false; }
-bool RelayClient::Join(const uint8_t*, int*, int) { return false; }
-bool RelayClient::SendRestart() { return false; }
-bool RelayClient::Resolve(const char*, uint8_t*) { return false; }
-bool RelayClient::Heartbeat() { return false; }
-int RelayClient::List(const char*, uint16_t, Game*, int) { return -1; }
-bool RelayClient::SendStart() { return false; }
-void RelayClient::Collect() {}
-bool RelayClient::Send(const uint8_t*, int) { return false; }
-bool RelayClient::Recv(std::vector<std::vector<uint8_t>>&) { return false; }
-
-}  // namespace net
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
-
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -69,10 +64,101 @@ bool RelayClient::Recv(std::vector<std::vector<uint8_t>>&) { return false; }
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-#include <cstdio>
+#endif
 
 namespace net {
+
+namespace {
+// One socket layer for Winsock and POSIX. A socket is held as intptr_t; -1 is none.
+#if defined(_WIN32)
+using SockLen = int;
+struct WsaOnce {
+    WsaOnce() {
+        WSADATA w;
+        WSAStartup(MAKEWORD(2, 2), &w);
+    }
+};
+
+SOCKET Native(intptr_t s) { return SOCKET(s); }
+
+intptr_t OpenUdp() {
+    static WsaOnce wsa;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return -1;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    // Without this, an ICMP port unreachable fails the next recvfrom with WSAECONNRESET.
+    BOOL off = FALSE;
+    DWORD ret = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof off, nullptr, 0, &ret, nullptr, nullptr);
+    return intptr_t(s);
+}
+
+void CloseSock(intptr_t s) {
+    if (s >= 0) closesocket(Native(s));
+}
+
+int WaitReadable(intptr_t s, int ms) {
+    WSAPOLLFD p{};
+    p.fd = Native(s);
+    p.events = POLLRDNORM;
+    return WSAPoll(&p, 1, ms);
+}
+
+bool Interrupted() { return WSAGetLastError() == WSAEINTR; }
+
+bool Transient() {
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINTR || e == WSAECONNRESET;
+}
+#else
+using SockLen = socklen_t;
+
+int Native(intptr_t s) { return int(s); }
+
+intptr_t OpenUdp() {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    return s;
+}
+
+void CloseSock(intptr_t s) {
+    if (s >= 0) close(Native(s));
+}
+
+int WaitReadable(intptr_t s, int ms) {
+    pollfd p{};
+    p.fd = Native(s);
+    p.events = POLLIN;
+    return poll(&p, 1, ms);
+}
+
+bool Interrupted() { return errno == EINTR; }
+
+bool Transient() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+#endif
+
+int SendTo(intptr_t s, const void* data, int n, const sockaddr_in& to) {
+    return int(sendto(Native(s), static_cast<const char*>(data), n, 0, reinterpret_cast<const sockaddr*>(&to),
+                      sizeof to));
+}
+
+// Both values are in network order, as sockaddr_in holds them.
+sockaddr_in AddrOf(uint32_t ip, uint16_t port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = ip;
+    a.sin_port = port;
+    return a;
+}
+
+int RecvFrom(intptr_t s, void* buf, int cap, sockaddr_in* from) {
+    SockLen flen = sizeof *from;
+    return int(recvfrom(Native(s), static_cast<char*>(buf), cap, 0, reinterpret_cast<sockaddr*>(from), &flen));
+}
+}  // namespace
 
 namespace {
 constexpr uint8_t kOpen = 1;
@@ -88,6 +174,9 @@ constexpr uint8_t kList = 10;
 constexpr uint8_t kHeartbeat = 11;
 constexpr uint8_t kRestart = 12;
 constexpr int kBudgetMs = 2000;
+constexpr auto kRestartRetry = std::chrono::milliseconds(200);
+constexpr auto kRejoinStartBudget = std::chrono::seconds(60);
+using Clock = std::chrono::steady_clock;
 
 bool FillAddr(const std::string& host, uint16_t port, sockaddr_in* out) {
     if (!out || port == 0 || host.empty()) return false;
@@ -105,54 +194,59 @@ bool FillAddr(const std::string& host, uint16_t port, sockaddr_in* out) {
 }  // namespace
 
 RelayClient::RelayClient(Config cfg) : port_(cfg.relay_port), host_(std::move(cfg.relay_host)) {
-    sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+    sock_ = OpenUdp();
     if (sock_ < 0) return;
     if (!SetSockAddr(host_, port_)) {
-        close(sock_);
+        CloseSock(sock_);
         sock_ = -1;
-        return;
     }
-    int flags = fcntl(sock_, F_GETFL, 0);
-    if (flags >= 0) fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
 }
 
 RelayClient::~RelayClient() {
-    if (sock_ >= 0) close(sock_);
+    CloseSock(sock_);
 }
 
 bool RelayClient::SetSockAddr(const std::string& host, uint16_t port) {
-    std::memset(&relay_addr_, 0, sizeof relay_addr_);
-    return FillAddr(host, port, &relay_addr_);
+    sockaddr_in addr{};
+    if (!FillAddr(host, port, &addr)) return false;
+    relay_ip_ = addr.sin_addr.s_addr;
+    relay_port_be_ = addr.sin_port;
+    return true;
 }
 
-bool RelayClient::RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* extra, int extra_n) {
+bool RelayClient::SendPacket(const uint8_t* pkt, int n) {
+    return SendTo(sock_, pkt, n, AddrOf(relay_ip_, relay_port_be_)) == n;
+}
+
+bool RelayClient::RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* extra, int extra_n, bool retry) {
     fail_ = 1;
     if (sock_ < 0 || !pkt || n <= 0) return false;
-    if (sendto(sock_, pkt, size_t(n), 0, reinterpret_cast<sockaddr*>(&relay_addr_), sizeof relay_addr_) != n)
-        return false;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kBudgetMs);
+    if (!SendPacket(pkt, n)) return false;
+    const auto end = Clock::now() + std::chrono::milliseconds(kBudgetMs);
+    auto next = end;
+    if (retry) next = Clock::now() + kRestartRetry;
     uint8_t buf[64];
-    while (std::chrono::steady_clock::now() < end) {
-        int left = int(std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now())
-                           .count());
-        if (left < 0) left = 0;
-        pollfd pfd{};
-        pfd.fd = sock_;
-        pfd.events = POLLIN;
-        int rc = poll(&pfd, 1, left);
+    for (auto now = Clock::now(); now < end; now = Clock::now()) {
+        if (retry && now >= next) {
+            SendPacket(pkt, n);
+            next = now + kRestartRetry;
+        }
+        int left = int(std::chrono::ceil<std::chrono::milliseconds>(std::min(end, next) - now).count());
+        int rc = WaitReadable(sock_, left);
         if (rc < 0) {
-            if (errno == EINTR) continue;
+            if (Interrupted()) continue;
             return false;
         }
-        if (rc == 0) return false;
+        if (rc == 0) continue;
         sockaddr_in from{};
-        socklen_t flen = sizeof from;
-        ssize_t got = recvfrom(sock_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
+        int got = RecvFrom(sock_, buf, int(sizeof buf), &from);
         if (got < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            if (Transient()) continue;
             return false;
         }
         if (got < 1) continue;
+        if (retry && (from.sin_addr.s_addr != relay_ip_ || from.sin_port != relay_port_be_))
+            continue;
         if (buf[0] == kRoster) {
             TakeRoster(buf, int(got));
             continue;
@@ -161,19 +255,18 @@ bool RelayClient::RoundTrip(const uint8_t* pkt, int n, uint8_t expect, uint8_t* 
             TakeStart(buf, int(got));
             continue;
         }
-        if (buf[0] == kRestart) {
-            TakeRestart();
-            continue;
-        }
-        if (buf[0] == kReject) {
+        if (buf[0] == kRestart) continue;
+        if (buf[0] == kReject && (!retry || got == 1)) {
             fail_ = 2;
             return false;
         }
         if (buf[0] != expect) {
+            if (retry) continue;
             fail_ = 2;
             return false;
         }
         if (extra_n > 0) {
+            if (got != 1 + extra_n && retry) continue;
             if (got != 1 + extra_n || !extra) return false;
             std::memcpy(extra, buf + 1, size_t(extra_n));
         }
@@ -206,12 +299,12 @@ bool RelayClient::OpenMatch(const OpenInfo& info, uint8_t token_out[kTokenLen], 
     return true;
 }
 
-bool RelayClient::Resolve(const char code[kCodeLen], uint8_t token_out[kTokenLen]) {
+bool RelayClient::Resolve(const char code[kCodeLen], uint8_t token_out[kTokenLen], bool rejoin) {
     if (!code || !token_out) return false;
     uint8_t pkt[1 + kCodeLen];
     pkt[0] = kResolve;
     std::memcpy(pkt + 1, code, kCodeLen);
-    return RoundTrip(pkt, int(sizeof pkt), kAccept, token_out, kTokenLen);
+    return RoundTrip(pkt, int(sizeof pkt), kAccept, token_out, kTokenLen, rejoin);
 }
 
 bool RelayClient::Heartbeat() {
@@ -219,37 +312,32 @@ bool RelayClient::Heartbeat() {
     uint8_t pkt[1 + kTokenLen];
     pkt[0] = kHeartbeat;
     std::memcpy(pkt + 1, token_, kTokenLen);
-    ssize_t sent = sendto(sock_, pkt, sizeof pkt, 0, reinterpret_cast<sockaddr*>(&relay_addr_), sizeof relay_addr_);
-    return sent == ssize_t(sizeof pkt);
+    return SendTo(sock_, pkt, int(sizeof pkt), AddrOf(relay_ip_, relay_port_be_)) == int(sizeof pkt);
 }
 
 int RelayClient::List(const char* host, uint16_t port, Game* out, int cap) {
     if (!host || !host[0] || !out || cap <= 0 || port == 0) return -1;
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    intptr_t sock = OpenUdp();
     if (sock < 0) return -1;
     sockaddr_in dest{};
     if (!FillAddr(host, port, &dest)) {
-        close(sock);
+        CloseSock(sock);
         return -1;
     }
     uint8_t pkt = kList;
-    if (sendto(sock, &pkt, 1, 0, reinterpret_cast<sockaddr*>(&dest), sizeof dest) != 1) {
-        close(sock);
+    if (SendTo(sock, &pkt, 1, dest) != 1) {
+        CloseSock(sock);
         return -1;
     }
-    pollfd pfd{};
-    pfd.fd = sock;
-    pfd.events = POLLIN;
-    int rc = poll(&pfd, 1, kBudgetMs);
+    int rc = WaitReadable(sock, kBudgetMs);
     if (rc <= 0) {
-        close(sock);
+        CloseSock(sock);
         return -1;
     }
     uint8_t buf[1200];
     sockaddr_in from{};
-    socklen_t flen = sizeof from;
-    ssize_t got = recvfrom(sock, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
-    close(sock);
+    int got = RecvFrom(sock, buf, int(sizeof buf), &from);
+    CloseSock(sock);
     if (got < 2 || buf[0] != kList) return -1;
     int count = buf[1];
     int off = 2;
@@ -283,6 +371,7 @@ void RelayClient::TakeStart(const uint8_t* buf, int n) {
     if (mask == 0) return;
     start_mask_ = mask;
     started_ = true;
+    if (handshake_error_ == RelayHandshakeError::Rejoin) handshake_error_ = RelayHandshakeError::None;
 }
 
 bool RelayClient::SendStart() {
@@ -290,8 +379,7 @@ bool RelayClient::SendStart() {
     uint8_t pkt[1 + kTokenLen];
     pkt[0] = kStart;
     std::memcpy(pkt + 1, token_, kTokenLen);
-    ssize_t sent = sendto(sock_, pkt, sizeof pkt, 0, reinterpret_cast<sockaddr*>(&relay_addr_), sizeof relay_addr_);
-    return sent == ssize_t(sizeof pkt);
+    return SendTo(sock_, pkt, int(sizeof pkt), AddrOf(relay_ip_, relay_port_be_)) == int(sizeof pkt);
 }
 
 bool RelayClient::Join(const uint8_t token[kTokenLen], int* seat, int prefer) {
@@ -300,29 +388,64 @@ bool RelayClient::Join(const uint8_t token[kTokenLen], int* seat, int prefer) {
     pkt[0] = kJoin;
     std::memcpy(pkt + 1, token, kTokenLen);
     int n = 1 + kTokenLen;
-    if (prefer >= 1 && prefer <= 4) pkt[n++] = uint8_t(prefer);
+    const bool preferred = prefer >= 1 && prefer <= 4;
+    if (preferred) pkt[n++] = uint8_t(prefer);
     uint8_t got_seat = 0;
-    if (!RoundTrip(pkt, n, kJoined, &got_seat, 1)) return false;
+    if (!RoundTrip(pkt, n, kJoined, &got_seat, 1, preferred)) return false;
     if (got_seat < 1 || got_seat > 4) return false;
+    if (preferred && got_seat != prefer) return false;
     *seat = int(got_seat);
     std::memcpy(token_, token, kTokenLen);
     CodeOf(token_, code_);
     ready_ = true;
+    if (preferred) {
+        preferred_seat_ = prefer;
+        const auto now = Clock::now();
+        retry_at_ = now + kRestartRetry;
+        retry_until_ = now + kRejoinStartBudget;
+    }
     return true;
 }
 
 void RelayClient::TakeRestart() {
     restart_ = true;
+    handshake_error_ = RelayHandshakeError::None;
     g_restart_ui.store(1, std::memory_order_release);
 }
 
 bool RelayClient::SendRestart() {
     if (!ready_ || sock_ < 0) return false;
-    uint8_t pkt[1 + kTokenLen];
-    pkt[0] = kRestart;
+    const auto now = Clock::now();
+    if (restart_ || now < retry_until_) return true;
+    preferred_seat_ = 0;
+    retry_at_ = now;
+    retry_until_ = now + std::chrono::milliseconds(kBudgetMs);
+    handshake_error_ = RelayHandshakeError::None;
+    if (RetryHandshake()) return true;
+    retry_until_ = {};
+    return false;
+}
+
+bool RelayClient::RetryHandshake() {
+    if (retry_until_ == Clock::time_point{}) return false;
+    if (restart_ || (preferred_seat_ && started_)) {
+        retry_until_ = {};
+        return false;
+    }
+    const auto now = Clock::now();
+    if (now >= retry_until_) {
+        handshake_error_ = preferred_seat_ ? RelayHandshakeError::Rejoin : RelayHandshakeError::Restart;
+        retry_until_ = {};
+        return false;
+    }
+    if (now < retry_at_) return false;
+    retry_at_ = now + kRestartRetry;
+    uint8_t pkt[1 + kTokenLen + 1];
+    pkt[0] = preferred_seat_ ? kJoin : kRestart;
     std::memcpy(pkt + 1, token_, kTokenLen);
-    ssize_t sent = sendto(sock_, pkt, sizeof pkt, 0, reinterpret_cast<sockaddr*>(&relay_addr_), sizeof relay_addr_);
-    return sent == ssize_t(sizeof pkt);
+    int n = 1 + kTokenLen;
+    if (preferred_seat_) pkt[n++] = uint8_t(preferred_seat_);
+    return SendPacket(pkt, n);
 }
 
 void RelayClient::Collect() {
@@ -330,24 +453,32 @@ void RelayClient::Collect() {
     for (;;) {
         uint8_t buf[2048];
         sockaddr_in from{};
-        socklen_t flen = sizeof from;
-        ssize_t n = recvfrom(sock_, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &flen);
-        if (n < 0) return;
+        int n = RecvFrom(sock_, buf, int(sizeof buf), &from);
+        if (n < 0) break;
         if (n == 0) continue;
+        const bool from_relay = from.sin_addr.s_addr == relay_ip_ && from.sin_port == relay_port_be_;
         if (buf[0] == kRoster) {
             TakeRoster(buf, int(n));
             continue;
         }
         if (buf[0] == kStart) {
-            TakeStart(buf, int(n));
+            if (!preferred_seat_ || from_relay) TakeStart(buf, int(n));
             continue;
         }
         if (buf[0] == kRestart) {
-            TakeRestart();
+            if (ready_ && n == 1 && from_relay) TakeRestart();
             continue;
         }
+        if (from_relay && n == 1 && buf[0] == kReject && retry_until_ != Clock::time_point{} &&
+            !restart_ && (!preferred_seat_ || !started_)) {
+            handshake_error_ = preferred_seat_ ? RelayHandshakeError::Rejoin : RelayHandshakeError::Restart;
+            retry_until_ = {};
+            continue;
+        }
+        if (preferred_seat_ && buf[0] == kJoined && n == 2) continue;
         held_.emplace_back(buf, buf + n);
     }
+    RetryHandshake();
 }
 
 bool RelayClient::Send(const uint8_t* data, int n) {
@@ -358,8 +489,7 @@ bool RelayClient::Send(const uint8_t* data, int n) {
     std::memcpy(pkt + 1, token_, kTokenLen);
     if (n > 0) std::memcpy(pkt + 1 + kTokenLen, data, size_t(n));
     int total = 1 + kTokenLen + n;
-    ssize_t sent = sendto(sock_, pkt, size_t(total), 0, reinterpret_cast<sockaddr*>(&relay_addr_), sizeof relay_addr_);
-    return sent == total;
+    return SendTo(sock_, pkt, total, AddrOf(relay_ip_, relay_port_be_)) == total;
 }
 
 bool RelayClient::Recv(std::vector<std::vector<uint8_t>>& out) {
@@ -372,9 +502,11 @@ bool RelayClient::Recv(std::vector<std::vector<uint8_t>>& out) {
 
 }  // namespace net
 
-#endif
-
 namespace net {
+
+RelayHandshakeError RelayClient::TakeHandshakeError() {
+    return std::exchange(handshake_error_, RelayHandshakeError::None);
+}
 
 void ArmRelay(int seat, std::unique_ptr<RelayClient> client) {
     {
@@ -452,6 +584,11 @@ bool RelayWantsRestart() {
         if (g_client->Restart()) g_restart_ui.store(1, std::memory_order_release);
     }
     return g_restart_ui.load(std::memory_order_acquire) != 0;
+}
+
+RelayHandshakeError RelayTakeHandshakeError() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_client ? g_client->TakeHandshakeError() : RelayHandshakeError::None;
 }
 
 bool RelayRejoinInfo(char* code, int code_n, char* relay, int relay_n) {

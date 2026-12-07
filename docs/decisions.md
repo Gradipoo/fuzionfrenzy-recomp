@@ -480,3 +480,23 @@ Reopen when a public relay hostname is chosen, or when a router the host uses ca
 America/Los_Angeles. Host online tries PCP (RFC 6887, version 2 on UDP 5351) only after UPnP IGD fails and NAT-PMP (version 0 on that same port) gets no reply. A PCP MAP uses the external address and mapped port the same way. A loopback, private, link-local, multicast, or CGNAT address (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`) still stops the relay. The guard deletes that mapping with a MAP lifetime of 0. The one hour lease, renewed while the host is up, is the fallback if the delete is lost.
 
 Reopen if a delete with lifetime 0 leaves the port open, or if a router that speaks PCP needs a different external address encoding than an IPv4-mapped address.
+
+## 2026-11-19: Retry the relay restart handshake
+
+America/Los_Angeles. The relay retries restart notices while reserving the
+original seat numbers. It rejects ordinary joins during restart, hides the
+room from the public list, and allows its code to resolve for returning
+players. Preferred joins from a returned endpoint are idempotent and repeat
+the start notice after the match starts. The client retries a restart request
+and preferred join, and polls for a missed start notice. An incomplete relay
+restart expires after 60 seconds. The shared session token does not prove
+which player owns a seat. The user ran the relay loopback reproduction and
+regression suite outside the agent sandbox: both passed. Those tests exercise
+the relay server, not the game client or an end-to-end match. The rejoin wait
+still requires a new lobby or exit after an error.
+
+## 2026-12-06: Windows relay client and Host online
+
+America/Los_Angeles. The relay client, `relay_server`, and Host online (router mapping and `relay_guard`) now build on Windows. The client and server use Winsock with UDP connection reset reports turned off. The Windows Start relaunch is a new process, so the guard follows a named mutex that every host process holds, not a pid, and gives the relaunched game 15 seconds to take it. Verified: Linux builds and tests, a MinGW cross build of the client, server, guard, and tests, and `test_relay_client` in the Windows CI job. Not verified: a Windows game build, a real router, or a Windows host relaunch.
+
+Reopen if the guard stops a relay during a Windows relaunch, or if the firewall prompt blocks Host online in practice.

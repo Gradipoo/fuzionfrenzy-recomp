@@ -76,23 +76,6 @@ bool ParsePcpMap(const uint8_t* pkt, int n, const uint8_t nonce[12], uint16_t in
 
 }  // namespace net
 
-#if defined(_WIN32)
-
-namespace net {
-
-bool StartHostedRelay(const char*, HostedRelay*, char* error, int error_n) {
-    if (error && error_n > 0) std::snprintf(error, size_t(error_n), "Internet play is not available.");
-    return false;
-}
-
-void StopHostedRelay() {}
-void InstallHostedRelay() {}
-int GuardMain(int, char**) { return 1; }
-
-}  // namespace net
-
-#else
-
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -101,6 +84,24 @@ int GuardMain(int, char**) { return 1; }
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#endif
+#include <windows.h>
+#include <iphlpapi.h>
+
+#include <random>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -123,6 +124,7 @@ int GuardMain(int, char**) { return 1; }
 #endif
 
 extern char** environ;
+#endif
 
 namespace net {
 namespace {
@@ -131,6 +133,96 @@ constexpr int kLease = 3600;
 constexpr const char* kNoRelay = "Could not start the relay.";
 constexpr const char* kNoPort = "The router did not open the port.";
 constexpr const char* kNoInet = "Internet play is not available.";
+
+// Sockets and processes differ on Windows. A socket is Sock, a process is its pid.
+#if defined(_WIN32)
+using Sock = SOCKET;
+using SockLen = int;
+constexpr Sock kNoSock = INVALID_SOCKET;
+#ifndef POLLIN
+#define POLLIN POLLRDNORM
+#endif
+
+struct WsaOnce {
+    WsaOnce() {
+        WSADATA w;
+        WSAStartup(MAKEWORD(2, 2), &w);
+    }
+};
+
+Sock OpenSock(int family, int type, int proto) {
+    static WsaOnce wsa;
+    return socket(family, type, proto);
+}
+
+void CloseSock(Sock s) {
+    if (s != kNoSock) closesocket(s);
+}
+
+int Poll(Sock s, short events, int ms) {
+    WSAPOLLFD p{};
+    p.fd = s;
+    p.events = events == POLLOUT ? POLLWRNORM : POLLRDNORM;
+    return WSAPoll(&p, 1, ms);
+}
+
+void SetBlocking(Sock s, bool on) {
+    u_long nb = on ? 0 : 1;
+    ioctlsocket(s, FIONBIO, &nb);
+}
+
+bool ConnectPending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool SockRetry() {
+    int e = WSAGetLastError();
+    return e == WSAEINTR || e == WSAEWOULDBLOCK;
+}
+int SelfPid() { return int(GetCurrentProcessId()); }
+#else
+using Sock = int;
+using SockLen = socklen_t;
+constexpr Sock kNoSock = -1;
+
+Sock OpenSock(int family, int type, int proto) { return socket(family, type, proto); }
+
+void CloseSock(Sock s) {
+    if (s >= 0) close(s);
+}
+
+int Poll(Sock s, short events, int ms) {
+    pollfd p{s, events, 0};
+    return poll(&p, 1, ms);
+}
+
+void SetBlocking(Sock s, bool on) {
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return;
+    fcntl(s, F_SETFL, on ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+}
+
+bool ConnectPending() { return errno == EINPROGRESS; }
+bool SockRetry() { return errno == EINTR || errno == EAGAIN; }
+int SelfPid() { return int(getpid()); }
+#endif
+
+int SendTo(Sock s, const void* data, int n, const sockaddr_in& to) {
+    return int(sendto(s, static_cast<const char*>(data), n, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to));
+}
+
+int RecvFrom(Sock s, void* buf, int cap, sockaddr_in* from) {
+    SockLen fl = sizeof *from;
+    return int(recvfrom(s, static_cast<char*>(buf), cap, 0, reinterpret_cast<sockaddr*>(from), &fl));
+}
+
+bool SameText(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x = char(x - 32);
+        if (y >= 'a' && y <= 'z') y = char(y - 32);
+        if (x != y) return false;
+        if (!x) return true;
+    }
+    return true;
+}
 
 struct MapState {
     int kind = 0;  // 1 UPnP, 2 NAT-PMP, 3 PCP
@@ -156,6 +248,45 @@ void SetErr(char* error, int error_n, const char* text) {
     if (error && error_n > 0) std::snprintf(error, size_t(error_n), "%s", text ? text : "");
 }
 
+#if defined(_WIN32)
+// The creation time tells a reused pid apart, as the start time does on POSIX.
+bool ProcessStart(int pid, char* out, int n) {
+    if (!out || n < 2 || pid <= 0) return false;
+    out[0] = '\0';
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+    if (!h) return false;
+    FILETIME created{}, exited{}, kernel_t{}, user_t{};
+    bool ok = GetProcessTimes(h, &created, &exited, &kernel_t, &user_t) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    unsigned long long t = (unsigned long long)created.dwHighDateTime << 32 | created.dwLowDateTime;
+    std::snprintf(out, size_t(n), "%llu", t);
+    return true;
+}
+
+bool SameProcess(int pid, const char* start) {
+    if (pid <= 0) return false;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+    if (!h) return false;
+    bool live = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    if (!live) return false;
+    if (!start || !start[0]) return true;
+    char now[80];
+    if (!ProcessStart(pid, now, int(sizeof now))) return true;
+    return std::strcmp(now, start) == 0;
+}
+
+// Windows has no console signal for another process tree, so polite is a plain stop.
+void KillPid(int pid, const char* start, bool) {
+    if (!SameProcess(pid, start)) return;
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(pid));
+    if (!h) return;
+    TerminateProcess(h, 0);
+    WaitForSingleObject(h, 1000);
+    CloseHandle(h);
+}
+#else
 bool ProcessStart(int pid, char* out, int n) {
     if (!out || n < 2 || pid <= 0) return false;
     out[0] = '\0';
@@ -224,63 +355,65 @@ void KillPid(int pid, const char* start, bool polite) {
     Reap(pid);
 }
 
-int Dial(const char* host, int port) {
+#endif
+
+Sock Dial(const char* host, int port) {
     char port_s[8];
     std::snprintf(port_s, sizeof port_s, "%d", port);
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(host, port_s, &hints, &res) != 0) return -1;
-    int fd = -1;
+#if defined(_WIN32)
+    static WsaOnce wsa;  // getaddrinfo needs Winsock before the first socket.
+#endif
+    if (getaddrinfo(host, port_s, &hints, &res) != 0) return kNoSock;
+    Sock fd = kNoSock;
     for (addrinfo* it = res; it; it = it->ai_next) {
-        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (fd < 0) continue;
+        fd = OpenSock(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd == kNoSock) continue;
 #if defined(SO_NOSIGPIPE)
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        int rc = connect(fd, it->ai_addr, it->ai_addrlen);
-        if (rc != 0 && errno != EINPROGRESS) {
-            close(fd);
-            fd = -1;
+        SetBlocking(fd, false);
+        int rc = connect(fd, it->ai_addr, SockLen(it->ai_addrlen));
+        if (rc != 0 && !ConnectPending()) {
+            CloseSock(fd);
+            fd = kNoSock;
             continue;
         }
-        pollfd pfd{fd, POLLOUT, 0};
-        if (poll(&pfd, 1, 2000) <= 0) {
-            close(fd);
-            fd = -1;
+        if (Poll(fd, POLLOUT, 2000) <= 0) {
+            CloseSock(fd);
+            fd = kNoSock;
             continue;
         }
         int err = 0;
-        socklen_t el = sizeof err;
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
+        SockLen el = sizeof err;
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &el);
         if (err != 0) {
-            close(fd);
-            fd = -1;
+            CloseSock(fd);
+            fd = kNoSock;
             continue;
         }
-        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        SetBlocking(fd, true);
         break;
     }
     freeaddrinfo(res);
     return fd;
 }
 
-bool SendAll(int fd, const char* data, int n) {
+bool SendAll(Sock fd, const char* data, int n) {
     int off = 0;
     while (off < n) {
-        pollfd pfd{fd, POLLOUT, 0};
-        if (poll(&pfd, 1, 3000) <= 0) return false;
+        if (Poll(fd, POLLOUT, 3000) <= 0) return false;
 #if defined(MSG_NOSIGNAL)
-        ssize_t w = send(fd, data + off, size_t(n - off), MSG_NOSIGNAL);
+        int w = int(send(fd, data + off, size_t(n - off), MSG_NOSIGNAL));
 #else
-        ssize_t w = send(fd, data + off, size_t(n - off), 0);
+        int w = int(send(fd, data + off, n - off, 0));
 #endif
         if (w < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            if (SockRetry()) continue;
             return false;
         }
         if (w == 0) return false;
@@ -289,14 +422,13 @@ bool SendAll(int fd, const char* data, int n) {
     return true;
 }
 
-bool RecvAppend(int fd, std::string* raw, int cap) {
+bool RecvAppend(Sock fd, std::string* raw, int cap) {
     char buf[2048];
-    pollfd pfd{fd, POLLIN, 0};
-    int pr = poll(&pfd, 1, 3000);
-    if (pr < 0 && errno == EINTR) return true;
+    int pr = Poll(fd, POLLIN, 3000);
+    if (pr < 0 && SockRetry()) return true;
     if (pr <= 0) return false;
-    ssize_t n = recv(fd, buf, sizeof buf, 0);
-    if (n < 0) return errno == EINTR || errno == EAGAIN;
+    int n = int(recv(fd, buf, int(sizeof buf), 0));
+    if (n < 0) return SockRetry();
     if (n == 0) return false;
     if (int(raw->size()) + int(n) > cap) return false;
     raw->append(buf, buf + n);
@@ -415,8 +547,8 @@ bool JoinUrl(const char* base, const char* ref, char* out, int n) {
 }
 
 bool Http(const Url& url, const char* body, const char* soap_action, std::string* raw) {
-    int fd = Dial(url.host, url.port);
-    if (fd < 0) return false;
+    Sock fd = Dial(url.host, url.port);
+    if (fd == kNoSock) return false;
     char head[1400];
     int body_n = body ? int(std::strlen(body)) : 0;
     int hn = 0;
@@ -438,7 +570,7 @@ bool Http(const Url& url, const char* body, const char* soap_action, std::string
             if (raw->size() == before) break;
         }
     }
-    close(fd);
+    CloseSock(fd);
     if (!ok || raw->empty()) return false;
     size_t line = raw->find("\r\n");
     std::string status = raw->substr(0, line == std::string::npos ? raw->size() : line);
@@ -472,7 +604,7 @@ std::string BodyOf(const std::string& raw) {
 bool LocationOf(const char* msg, char* out, int n) {
     const char* p = msg;
     while (p && *p) {
-        if (strncasecmp(p, "LOCATION:", 9) == 0) {
+        if (SameText(p, "LOCATION:", 9)) {
             p += 9;
             while (*p == ' ' || *p == '\t') p++;
             int i = 0;
@@ -495,16 +627,19 @@ bool LocalIp(const char* peer, int port, char* out, int n) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(peer, port_s, &hints, &res) != 0 || !res) return false;
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    bool ok = false;
-    if (fd >= 0 && connect(fd, res->ai_addr, res->ai_addrlen) == 0) {
-        sockaddr_in me{};
-        socklen_t len = sizeof me;
-        if (getsockname(fd, reinterpret_cast<sockaddr*>(&me), &len) == 0)
-            ok = inet_ntop(AF_INET, &me.sin_addr, out, socklen_t(n)) != nullptr;
+    Sock fd = OpenSock(AF_INET, SOCK_DGRAM, 0);
+    if (getaddrinfo(peer, port_s, &hints, &res) != 0 || !res) {
+        CloseSock(fd);
+        return false;
     }
-    if (fd >= 0) close(fd);
+    bool ok = false;
+    if (fd != kNoSock && connect(fd, res->ai_addr, SockLen(res->ai_addrlen)) == 0) {
+        sockaddr_in me{};
+        SockLen len = sizeof me;
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&me), &len) == 0)
+            ok = inet_ntop(AF_INET, &me.sin_addr, out, size_t(n)) != nullptr;
+    }
+    CloseSock(fd);
     freeaddrinfo(res);
     return ok && out[0];
 }
@@ -553,10 +688,10 @@ bool ControlUrl(const std::string& xml, const char* service_tail, char* service,
 
 bool Discover(char locations[][512], int* count, int cap) {
     *count = 0;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
+    Sock fd = OpenSock(AF_INET, SOCK_DGRAM, 0);
+    if (fd == kNoSock) return false;
     int ttl = 2;
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof ttl);
     sockaddr_in dest{};
     dest.sin_family = AF_INET;
     dest.sin_port = htons(1900);
@@ -576,15 +711,13 @@ bool Discover(char locations[][512], int* count, int cap) {
                               "ST: %s\r\n"
                               "\r\n",
                               st);
-        if (n > 0) sendto(fd, pkt, size_t(n), 0, reinterpret_cast<sockaddr*>(&dest), sizeof dest);
+        if (n > 0) SendTo(fd, pkt, n, dest);
     }
     char buf[2048];
     for (;;) {
-        pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, *count == 0 ? 1500 : 400) <= 0) break;
+        if (Poll(fd, POLLIN, *count == 0 ? 1500 : 400) <= 0) break;
         sockaddr_in from{};
-        socklen_t fl = sizeof from;
-        ssize_t n = recvfrom(fd, buf, sizeof buf - 1, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        int n = RecvFrom(fd, buf, int(sizeof buf) - 1, &from);
         if (n <= 0) continue;
         buf[n] = '\0';
         char loc[512];
@@ -596,7 +729,7 @@ bool Discover(char locations[][512], int* count, int cap) {
         std::snprintf(locations[*count], 512, "%s", loc);
         (*count)++;
     }
-    close(fd);
+    CloseSock(fd);
     return *count > 0;
 }
 
@@ -652,7 +785,16 @@ bool AddUpnp(MapState* st, uint16_t local_port) {
 }
 
 bool Gateway(char* out, int n) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    // The next hop toward a public address is the default gateway.
+    MIB_IPFORWARDROW row{};
+    in_addr probe{};
+    inet_pton(AF_INET, "8.8.8.8", &probe);
+    if (GetBestRoute(probe.s_addr, 0, &row) != NO_ERROR || row.dwForwardNextHop == 0) return false;
+    in_addr gw{};
+    gw.s_addr = row.dwForwardNextHop;
+    return inet_ntop(AF_INET, &gw, out, size_t(n)) != nullptr;
+#elif defined(__APPLE__)
     int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY};
     size_t len = 0;
     if (sysctl(mib, 6, nullptr, &len, nullptr, 0) == 0 && len > 0) {
@@ -721,37 +863,39 @@ bool Gateway(char* out, int n) {
 }
 
 bool PmpExchange(const char* gateway, const uint8_t* req, int req_n, uint8_t* resp, int resp_n) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
+    Sock fd = OpenSock(AF_INET, SOCK_DGRAM, 0);
+    if (fd == kNoSock) return false;
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_port = htons(5351);
     if (inet_pton(AF_INET, gateway, &to.sin_addr) != 1) {
-        close(fd);
+        CloseSock(fd);
         return false;
     }
     int wait_ms = 250;
     bool ok = false;
     for (int attempt = 0; attempt < 4 && !ok; attempt++) {
-        if (sendto(fd, req, size_t(req_n), 0, reinterpret_cast<sockaddr*>(&to), sizeof to) != req_n) break;
-        pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, wait_ms) <= 0) {
+        if (SendTo(fd, req, req_n, to) != req_n) break;
+        if (Poll(fd, POLLIN, wait_ms) <= 0) {
             wait_ms *= 2;
             continue;
         }
         sockaddr_in from{};
-        socklen_t fl = sizeof from;
-        ssize_t n = recvfrom(fd, resp, size_t(resp_n), 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        int n = RecvFrom(fd, resp, resp_n, &from);
         if (n == resp_n && from.sin_addr.s_addr == to.sin_addr.s_addr) ok = true;
         else wait_ms *= 2;
     }
-    close(fd);
+    CloseSock(fd);
     return ok;
 }
 
 bool RandomBytes(uint8_t* out, int n) {
     if (!out || n <= 0) return false;
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    std::random_device rd;  // rand_s on the Windows runtimes, which is the system generator.
+    for (int i = 0; i < n; i++) out[i] = uint8_t(rd());
+    return true;
+#elif defined(__APPLE__)
     arc4random_buf(out, size_t(n));
     return true;
 #else
@@ -769,8 +913,8 @@ bool PcpExchange(const char* gateway, const char* client, const uint8_t* req, in
                  int* got) {
     if (got) *got = 0;
     if (!gateway || !client || !req || req_n <= 0 || !resp || resp_cap < 24) return false;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
+    Sock fd = OpenSock(AF_INET, SOCK_DGRAM, 0);
+    if (fd == kNoSock) return false;
     sockaddr_in local{};
     local.sin_family = AF_INET;
 #if defined(__APPLE__)
@@ -778,7 +922,7 @@ bool PcpExchange(const char* gateway, const char* client, const uint8_t* req, in
 #endif
     if (inet_pton(AF_INET, client, &local.sin_addr) != 1 ||
         bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
-        close(fd);
+        CloseSock(fd);
         return false;
     }
     sockaddr_in to{};
@@ -788,21 +932,19 @@ bool PcpExchange(const char* gateway, const char* client, const uint8_t* req, in
     to.sin_len = uint8_t(sizeof to);
 #endif
     if (inet_pton(AF_INET, gateway, &to.sin_addr) != 1) {
-        close(fd);
+        CloseSock(fd);
         return false;
     }
     int wait_ms = 250;
     bool ok = false;
     for (int attempt = 0; attempt < 4 && !ok; attempt++) {
-        if (sendto(fd, req, size_t(req_n), 0, reinterpret_cast<sockaddr*>(&to), sizeof to) != req_n) break;
-        pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, wait_ms) <= 0) {
+        if (SendTo(fd, req, req_n, to) != req_n) break;
+        if (Poll(fd, POLLIN, wait_ms) <= 0) {
             wait_ms *= 2;
             continue;
         }
         sockaddr_in from{};
-        socklen_t fl = sizeof from;
-        ssize_t n = recvfrom(fd, resp, size_t(resp_cap), 0, reinterpret_cast<sockaddr*>(&from), &fl);
+        int n = RecvFrom(fd, resp, resp_cap, &from);
         if (n >= 24 && n <= resp_cap && from.sin_addr.s_addr == to.sin_addr.s_addr) {
             if (got) *got = int(n);
             ok = true;
@@ -810,7 +952,7 @@ bool PcpExchange(const char* gateway, const char* client, const uint8_t* req, in
             wait_ms *= 2;
         }
     }
-    close(fd);
+    CloseSock(fd);
     return ok;
 }
 
@@ -1072,6 +1214,12 @@ bool ParseMap(const char* line, MapState* st) {
     return false;
 }
 
+#if defined(_WIN32)
+// _putenv_s also sets the process environment, which CreateProcess hands to the relaunch.
+int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
+int unsetenv(const char* name) { return _putenv_s(name, ""); }
+#endif
+
 void ClearEnv() {
     unsetenv("FUZION_RELAY_PID");
     unsetenv("FUZION_RELAY_BORN");
@@ -1129,6 +1277,172 @@ void EnsureRefresh() {
     });
 }
 
+#if defined(_WIN32)
+using PipeEnd = HANDLE;
+const PipeEnd kNoPipe = nullptr;
+
+void ClosePipe(PipeEnd p) {
+    if (p) CloseHandle(p);
+}
+
+std::wstring Wide(const char* text) {
+    // ExeDir().string() is in the ANSI code page on Windows.
+    int n = MultiByteToWideChar(CP_ACP, 0, text, -1, nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(size_t(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, text, -1, out.data(), n);
+    out.resize(size_t(n - 1));
+    return out;
+}
+
+// Starts dir\name.exe with no window. Only std_in and std_out are inherited.
+// The arguments are pids and start times, so they need no escaping.
+bool Launch(const char* dir, const char* name, const std::vector<std::string>& args, HANDLE std_in, HANDLE std_out,
+            int* pid) {
+    std::wstring exe = Wide(dir) + L"\\" + Wide(name) + L".exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    std::wstring cmd = L"\"" + exe + L"\"";
+    for (const std::string& a : args) cmd += L" \"" + Wide(a.c_str()) + L"\"";
+    HANDLE inherit[2];
+    DWORD count = 0;
+    if (std_in) inherit[count++] = std_in;
+    if (std_out) inherit[count++] = std_out;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<unsigned char> buf(size);
+    auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buf.data());
+    if (!InitializeProcThreadAttributeList(list, 1, 0, &size)) return false;
+    bool listed = count == 0 || UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                                          count * sizeof(HANDLE), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = std_in;
+    si.StartupInfo.hStdOutput = std_out;
+    si.StartupInfo.hStdError = nullptr;
+    si.lpAttributeList = list;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = listed && CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, count > 0 ? TRUE : FALSE,
+                                       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                       &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(list);
+    if (!ok) return false;
+    *pid = int(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool InheritablePipe(HANDLE* read_end, HANDLE* write_end, bool child_reads) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(read_end, write_end, &sa, 0)) return false;
+    // The parent's end stays in the parent.
+    SetHandleInformation(child_reads ? *write_end : *read_end, HANDLE_FLAG_INHERIT, 0);
+    return true;
+}
+
+bool SpawnRelay(const char* dir, int* pid, char* born, int born_n, int* port) {
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!InheritablePipe(&rd, &wr, false)) return false;
+    int child = 0;
+    bool started = Launch(dir, "relay_server", {"0", "1"}, nullptr, wr, &child);
+    CloseHandle(wr);
+    if (!started) {
+        CloseHandle(rd);
+        return false;
+    }
+    std::string line;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (line.find('\n') == std::string::npos && line.size() < 300 && std::chrono::steady_clock::now() < end) {
+        DWORD ready = 0;
+        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &ready, nullptr)) break;
+        if (ready == 0) {
+            Sleep(20);
+            continue;
+        }
+        char buf[128];
+        DWORD got = 0;
+        if (!ReadFile(rd, buf, DWORD(std::min<size_t>(sizeof buf, ready)), &got, nullptr) || got == 0) break;
+        line.append(buf, buf + got);
+    }
+    CloseHandle(rd);
+    int bound = 0;
+    if (std::sscanf(line.c_str(), "Relay listening on port %d", &bound) != 1 || bound <= 0 || bound > 65535) {
+        KillPid(child, nullptr, false);
+        return false;
+    }
+    *pid = child;
+    *port = bound;
+    ProcessStart(*pid, born, born_n);
+    return true;
+}
+
+bool SpawnGuard(const char* dir, int parent, const char* parent_start, int relay, const char* relay_start, int* guard,
+                char* guard_start, int guard_start_n, PipeEnd* write_fd) {
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!InheritablePipe(&rd, &wr, true)) return false;
+    int child = 0;
+    bool started = Launch(dir, "relay_guard",
+                          {std::to_string(parent), parent_start ? parent_start : "", std::to_string(relay),
+                           relay_start ? relay_start : ""},
+                          rd, nullptr, &child);
+    CloseHandle(rd);
+    if (!started) {
+        CloseHandle(wr);
+        return false;
+    }
+    *guard = child;
+    *write_fd = wr;
+    ProcessStart(*guard, guard_start, guard_start_n);
+    return true;
+}
+
+bool WriteLine(PipeEnd fd, const char* line) {
+    DWORD n = DWORD(std::strlen(line));
+    DWORD off = 0;
+    while (off < n) {
+        DWORD wrote = 0;
+        if (!WriteFile(fd, line + off, n - off, &wrote, nullptr) || wrote == 0) return false;
+        off += wrote;
+    }
+    return true;
+}
+
+// The relaunch on Windows is a new process with a new pid, so the guard
+// cannot watch one pid. Every host process instead owns a named mutex for
+// its relay. The mutex is abandoned when that process ends. The guard waits
+// a short time for the relaunched game to take it before it cleans up.
+std::wstring HostMutexName(int relay_pid) { return L"Local\\RingHostRelay-" + std::to_wstring(relay_pid); }
+
+void HoldHostMutex(int relay_pid) {
+    static std::mutex mu;
+    static std::vector<int> held;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        for (int pid : held)
+            if (pid == relay_pid) return;
+        held.push_back(relay_pid);
+    }
+    std::thread([relay_pid] {
+        HANDLE m = CreateMutexW(nullptr, FALSE, HostMutexName(relay_pid).c_str());
+        if (!m) return;
+        WaitForSingleObject(m, INFINITE);
+        // Ownership belongs to this thread, so it never returns.
+        for (;;) Sleep(INFINITE);
+    }).detach();
+}
+#else
+using PipeEnd = int;
+const PipeEnd kNoPipe = -1;
+
+void ClosePipe(PipeEnd p) {
+    if (p >= 0) close(p);
+}
+
+void HoldHostMutex(int) {}
+
 bool SpawnRelay(const char* dir, int* pid, char* born, int born_n, int* port) {
     char path[1024];
     if (std::snprintf(path, sizeof path, "%s/relay_server", dir) >= int(sizeof path)) return false;
@@ -1174,7 +1488,7 @@ bool SpawnRelay(const char* dir, int* pid, char* born, int born_n, int* port) {
 }
 
 bool SpawnGuard(const char* dir, int parent, const char* parent_start, int relay, const char* relay_start, int* guard,
-                char* guard_start, int guard_start_n, int* write_fd) {
+                char* guard_start, int guard_start_n, PipeEnd* write_fd) {
     char path[1024];
     if (std::snprintf(path, sizeof path, "%s/relay_guard", dir) >= int(sizeof path)) return false;
     if (access(path, X_OK) != 0) return false;
@@ -1230,6 +1544,8 @@ bool WriteLine(int fd, const char* line) {
     return true;
 }
 
+#endif
+
 }  // namespace
 
 void StopHostedRelay() {
@@ -1262,6 +1578,7 @@ void InstallHostedRelay() {
         live = g_state.kind > 0;
     }
     if (!live) return;
+    HoldHostMutex(loaded.relay_pid);
     ArmExit();
     EnsureRefresh();
 }
@@ -1281,11 +1598,12 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
         return false;
     }
     char self_start[80] = {};
-    ProcessStart(int(getpid()), self_start, int(sizeof self_start));
+    ProcessStart(SelfPid(), self_start, int(sizeof self_start));
+    HoldHostMutex(relay);
     int guard = -1;
-    int wake = -1;
+    PipeEnd wake = kNoPipe;
     char guard_start[80] = {};
-    bool have_guard = SpawnGuard(exe_dir, int(getpid()), self_start, relay, relay_start, &guard, guard_start,
+    bool have_guard = SpawnGuard(exe_dir, SelfPid(), self_start, relay, relay_start, &guard, guard_start,
                                  int(sizeof guard_start), &wake);
     MapState mapped;
     bool saw_private = false;
@@ -1317,7 +1635,7 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
         up = false;
     }
     if (!up || !PublicIPv4(mapped.public_ip)) {
-        if (wake >= 0) close(wake);
+        ClosePipe(wake);
         KillPid(guard, guard_start, false);
         KillPid(relay, relay_start, true);
         std::fprintf(stderr, "port_map: router did not give a public port\n");
@@ -1329,7 +1647,7 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
     std::snprintf(mapped.relay_start, sizeof mapped.relay_start, "%s", relay_start);
     std::snprintf(mapped.guard_start, sizeof mapped.guard_start, "%s", guard_start);
     char line[900];
-    if (have_guard && wake >= 0) {
+    if (have_guard && wake != kNoPipe) {
         if (MapLine(mapped, line, int(sizeof line) - 2)) {
             int n = int(std::strlen(line));
             line[n] = '\n';
@@ -1338,7 +1656,7 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
         } else {
             std::fprintf(stderr, "port_map: guard did not take the mapping\n");
         }
-        close(wake);
+        ClosePipe(wake);
     }
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -1355,6 +1673,45 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
     return true;
 }
 
+#if defined(_WIN32)
+int GuardMain(int argc, char** argv) {
+    if (argc < 5) return 1;
+    int relay = std::atoi(argv[3]);
+    const char* relay_start = argv[4];
+    // The host writes the mapping line, then closes the pipe.
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    char line[1200];
+    line[0] = '\0';
+    DWORD got = 0;
+    while (in && got + 1 < sizeof line && !std::strchr(line, '\n')) {
+        DWORD n = 0;
+        if (!ReadFile(in, line + got, DWORD(sizeof line - 1 - got), &n, nullptr) || n == 0) break;
+        got += n;
+        line[got] = '\0';
+    }
+    HANDLE m = CreateMutexW(nullptr, FALSE, HostMutexName(relay).c_str());
+    if (m) {
+        for (;;) {
+            // Returns when no host owns the mutex, or when the owner ended.
+            WaitForSingleObject(m, INFINITE);
+            ReleaseMutex(m);
+            bool back = false;
+            for (int i = 0; i < 60 && !back; i++) {
+                Sleep(250);
+                DWORD r = WaitForSingleObject(m, 0);
+                if (r == WAIT_TIMEOUT) back = true;
+                else ReleaseMutex(m);
+            }
+            if (!back) break;
+        }
+        CloseHandle(m);
+    }
+    MapState st;
+    if (ParseMap(line, &st)) Unmap(st);
+    KillPid(relay, relay_start, true);
+    return 0;
+}
+#else
 int GuardMain(int argc, char** argv) {
     signal(SIGHUP, SIG_IGN);
     signal(SIGINT, SIG_IGN);
@@ -1396,7 +1753,6 @@ int GuardMain(int argc, char** argv) {
     KillPid(relay, relay_start, true);
     return 0;
 }
+#endif
 
 }  // namespace net
-
-#endif
