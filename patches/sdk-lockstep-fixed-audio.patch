@@ -1,0 +1,69 @@
+diff --git a/runtime/xdk/dsound.cpp b/runtime/xdk/dsound.cpp
+index 0ff9be4..65e8672 100644
+--- a/runtime/xdk/dsound.cpp
++++ b/runtime/xdk/dsound.cpp
+@@ -6,6 +6,7 @@
+ #include <condition_variable>
+ #include <deque>
+ #include <map>
++#include <mutex>
+ #include <vector>
+ 
+ #include "audio/audio.h"
+@@ -281,7 +282,28 @@ void Deactivate(Voice& v) {
+     if (v.active) v.active = v.paused = v.ending = false;
+ }
+ 
+-// clock false: the SDL callback in fixed-step mode. Silence, and do not move a voice cursor.
++// XBE_FIXED_AUDIO. Under fixed step the present thread mixes each frame. Those
++// samples wait here for the device callback. Host memory only: the guest never
++// reads it, so the simulation stays the same. At most 200 ms waits, oldest dropped.
++std::mutex g_fixed_mu;
++std::deque<float> g_fixed_out;
++constexpr size_t kFixedCap = size_t(audio::kRate) * 2 / 5;
++
++void FixedPush(const float* in, uint32_t frames) {
++    std::lock_guard<std::mutex> lock(g_fixed_mu);
++    g_fixed_out.insert(g_fixed_out.end(), in, in + size_t(frames) * 2);
++    while (g_fixed_out.size() > kFixedCap) g_fixed_out.pop_front();
++}
++
++// out is already silence. A short queue leaves the rest silent.
++void FixedPull(float* out, uint32_t frames) {
++    std::lock_guard<std::mutex> lock(g_fixed_mu);
++    size_t n = std::min(g_fixed_out.size(), size_t(frames) * 2);
++    std::copy(g_fixed_out.begin(), g_fixed_out.begin() + std::ptrdiff_t(n), out);
++    g_fixed_out.erase(g_fixed_out.begin(), g_fixed_out.begin() + std::ptrdiff_t(n));
++}
++
++// clock false: the SDL callback in fixed-step mode. Do not move a voice cursor.
+ // The present thread advances the mixer by a fixed sample count instead.
+ void RenderClocked(float* out, uint32_t frames, bool clock) {
+     if (out && frames) std::memset(out, 0, frames * 2 * sizeof(float));
+@@ -385,7 +407,11 @@ void RenderClocked(float* out, uint32_t frames, bool clock) {
+     }
+ }
+ 
+-void Render(float* out, uint32_t frames) { RenderClocked(out, frames, !det::FixedStep()); }
++void Render(float* out, uint32_t frames) {
++    const bool fixed = det::FixedStep();
++    RenderClocked(out, frames, !fixed);
++    if (fixed && out && frames) FixedPull(out, frames);
++}
+ 
+ int64_t NowMs() {
+     using namespace std::chrono;
+@@ -488,11 +514,12 @@ float F32(uint32_t v) {
+ 
+ namespace dsound {
+ // One sim frame of audio on the thread that presented, then the completions that produced.
+-// The SDL callback stays silent for the whole fixed-step run, so this is the only cursor advance.
++// The device callback plays what this mixed and moves no cursor, so this is the only cursor advance.
+ void AdvanceFixed(X86Context& ctx, uint32_t frames) {
+     if (!frames) return;
+     std::vector<float> out(size_t(frames) * 2);
+     RenderClocked(out.data(), frames, true);
++    FixedPush(out.data(), frames);
+     std::vector<Done> done;
+     {
+         std::lock_guard<std::recursive_mutex> lock(g_lock);
