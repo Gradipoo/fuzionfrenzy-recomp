@@ -382,3 +382,18 @@ if(EXISTS "${SDK}/runtime/xdk/dsound.cpp" AND EXISTS "${_fixed_audio}")
         message(STATUS "applied patches/sdk-lockstep-fixed-audio.patch")
     endif()
 endif()
+
+# Fixed step paces at 60 whatever fps_cap says, so a high cap is safe online.
+set(_pace_fixed "${REPO}/patches/sdk-pace-fixed.patch")
+if(EXISTS "${SDK}/runtime/app/main_sdl.cpp" AND EXISTS "${_pace_fixed}")
+    file(READ "${SDK}/runtime/app/main_sdl.cpp" _pace_fixed_src)
+    if(NOT _pace_fixed_src MATCHES "XBE_PACE_FIXED")
+        xbe_ensure_git()
+        execute_process(COMMAND "${GIT_EXE}" -C "${SDK}" apply --whitespace=nowarn "${_pace_fixed}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "patches/sdk-pace-fixed.patch failed (${_rc})")
+        endif()
+        message(STATUS "applied patches/sdk-pace-fixed.patch")
+    endif()
+endif()

@@ -500,3 +500,9 @@ still requires a new lobby or exit after an error.
 America/Los_Angeles. The relay client, `relay_server`, and Host online (router mapping and `relay_guard`) now build on Windows. The client and server use Winsock with UDP connection reset reports turned off. The Windows Start relaunch is a new process, so the guard follows a named mutex that every host process holds, not a pid, and gives the relaunched game 15 seconds to take it. Verified: Linux builds and tests, a MinGW cross build of the client, server, guard, and tests, and `test_relay_client` in the Windows CI job. Not verified: a Windows game build, a real router, or a Windows host relaunch.
 
 Reopen if the guard stops a relay during a Windows relaunch, or if the firewall prompt blocks Host online in practice.
+
+## 2026-12-12: Frame cap up to 280, online held at 60
+
+America/Los_Angeles. The launchers and the F1 panel offer a 280 fps cap. Normal play steps by real time (`docs/status.md`, 30 vs 120 cap), so the cap changes the picture rate and not the game speed. Fixed step, which online play uses, advances one 60 Hz tick per present, so `app::Pace` now holds 60 there whatever the cap (`det::PaceCap`, `patches/sdk-pace-fixed.patch`). Before this, a 120 cap online would have run the match at twice its speed. No frame interpolation: online play renders at 60.
+
+Reopen if a scene in normal play runs faster or slower at 280 than at 60, or if online play should render above 60 (that needs render interpolation between sim ticks).

@@ -43,6 +43,7 @@ struct GameSettings: Codable, Equatable {
         (144, "144 fps"),
         (165, "165 fps"),
         (240, "240 fps"),
+        (280, "280 fps"),
     ]
 
     var resolutionLabel: String {

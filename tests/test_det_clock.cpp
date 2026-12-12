@@ -34,6 +34,11 @@ int main() {
     Expect(det::kAudioFrames == 800, "mixer frames per tick");
     Expect(det::PacePeriodNs(0) == 0, "pace off");
     Expect(det::PacePeriodNs(60) == 1000000000ull / 60ull, "pace 60");
+    Expect(det::PaceCap(280, false) == 280, "normal play takes the cap");
+    Expect(det::PaceCap(0, false) == 0, "normal play unlimited");
+    Expect(det::PaceCap(280, true) == 60, "fixed step holds 60 above");
+    Expect(det::PaceCap(30, true) == 60, "fixed step holds 60 below");
+    Expect(det::PaceCap(0, true) == 60, "fixed step is never unlimited");
     if (g_fails) {
         std::fprintf(stderr, "test_det_clock: %d failed\n", g_fails);
         return 1;

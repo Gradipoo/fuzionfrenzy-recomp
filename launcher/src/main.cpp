@@ -88,6 +88,7 @@ const CapChoice kCaps[] = {
     {144, "144 fps"},
     {165, "165 fps"},
     {240, "240 fps"},
+    {280, "280 fps"},
 };
 
 const int kRenderSteps[] = {50, 75, 100, 125, 150, 200};
@@ -520,7 +521,7 @@ int main(int, char**) {
                         save_settings();
                     }
                 }
-                Note("30 is the cooler cap. 60 is the game's pace.");
+                Note("30 is the cooler cap. Online play always runs at 60.");
 
                 arena::GroupLabel("vsync");
                 if (arena::Choice("vsync-on", "on", settings.vsync)) {
