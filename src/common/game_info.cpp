@@ -168,9 +168,11 @@ void AutostartPad(int port, input::Pad& pad) {
 }
 
 // every polled pad: the scripted self-test first, then the keyboard and mouse (input_kbm.cpp).
-// Both only ever add to what a real controller reported.
+// Both only ever add to what a real controller reported. What the controller pressed is noted
+// before the keyboard is merged in, for the button prompt style and the cursor.
 void PadHook(int port, input::Pad& pad) {
     AutostartPad(port, pad);
+    kbm::NotePad(port, pad);
     kbm::Apply(port, pad);
 }
 
@@ -203,7 +205,11 @@ const app::GameInfo app::kGame = {
 #else
     .images = {{"default.xbe", "FuzionFrenzy"}},   // each recompiled xbe and its exe, for title launches
 #endif
-    .options = {},                                 // no game-specific settings yet
+    // button prompt style per player (kbm::Glyphs): 0 auto, 1 controller, 2 keyboard and mouse
+    .options = {{"glyphs_p1", nullptr, &kbm::g_glyphs[0]},
+                {"glyphs_p2", nullptr, &kbm::g_glyphs[1]},
+                {"glyphs_p3", nullptr, &kbm::g_glyphs[2]},
+                {"glyphs_p4", nullptr, &kbm::g_glyphs[3]}},
     .load = nullptr,                         // reads more from the settings file's toml::table
     .save = nullptr,                         // writes more into it
     .init = &HostedRelayInit,                // hosted relay: refresh the lease, drop it on exit
