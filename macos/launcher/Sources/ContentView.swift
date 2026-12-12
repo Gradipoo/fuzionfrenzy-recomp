@@ -139,7 +139,7 @@ struct ContentView: View {
                         model.settings.fpsCap = cap
                     }
                 }
-                Text("30 is the cooler cap. 60 is the game's pace.")
+                Text("30 is the cooler cap. Online play always runs at 60.")
                     .font(.arena(12)).arenaSoft()
                     .foregroundStyle(Arena.ghost.opacity(0.65))
 

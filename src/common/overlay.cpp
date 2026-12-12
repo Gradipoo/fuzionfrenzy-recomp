@@ -86,7 +86,7 @@ constexpr app::Mode kResolutions[] = {
     {2560, 1080}, {2560, 1440}, {2560, 1600}, {3440, 1440}, {3840, 1080}, {3840, 1600},
     {3840, 2160}, {5120, 1440},
 };
-constexpr uint32_t kFpsCaps[] = {0, 30, 60, 72, 120, 144, 165, 240};
+constexpr uint32_t kFpsCaps[] = {0, 30, 60, 72, 120, 144, 165, 240, 280};
 constexpr uint32_t kAniso[] = {0, 2, 4, 8, 16};
 const char* const kAnisoNames[] = {"As the game asks", "2x", "4x", "8x", "16x"};
 const char* const kAspects[] = {"auto", "4:3", "16:9", "16:10", "21:9", "32:9"};
@@ -445,7 +445,7 @@ void DrawDisplay() {
         }
         ImGui::EndCombo();
     }
-    Note("Caps the presented frame rate; the game still steps by the time that really passed.");
+    Note("Caps the presented frame rate; the game still steps by the time that really passed. Online play always runs at 60.");
 
     Row("HDR");
     ImGui::Combo("##hdr", &g_draft.hdr, kHdrNames, int(std::size(kHdrNames)));

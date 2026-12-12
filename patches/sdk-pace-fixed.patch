@@ -1,0 +1,36 @@
+diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
+--- a/runtime/app/main.cpp
++++ b/runtime/app/main.cpp
+@@ -28,6 +28,7 @@
+ #include "app/app.h"
+ #include "common/overlay.h"
+ #include "common/play_online.h"
++#include "core/determinism.h"
+ #include "det/clock.h"
+ #include "core/input.h"
+ #include "core/log.h"
+@@ -308,7 +309,9 @@
+ void Pace() {
+     using clock = std::chrono::steady_clock;
+     static clock::time_point next = clock::now();
+-    uint32_t cap = Get().fps_cap;
++    // XBE_PACE_FIXED: fixed step is one 60 Hz tick per present, so online play
++    // holds 60 whatever the cap. Normal play steps by real time and takes the cap.
++    uint32_t cap = det::PaceCap(Get().fps_cap, det::FixedStep());
+     auto now = clock::now();
+     if (!cap) {
+         next = now;
+diff --git a/runtime/app/main_sdl.cpp b/runtime/app/main_sdl.cpp
+--- a/runtime/app/main_sdl.cpp
++++ b/runtime/app/main_sdl.cpp
+@@ -471,7 +471,9 @@
+ void Pace() {
+     using clock = std::chrono::steady_clock;
+     static clock::time_point next = clock::now();
+-    uint32_t cap = Get().fps_cap;
++    // XBE_PACE_FIXED: fixed step is one 60 Hz tick per present, so online play
++    // holds 60 whatever the cap. Normal play steps by real time and takes the cap.
++    uint32_t cap = det::PaceCap(Get().fps_cap, det::FixedStep());
+     auto now = clock::now();
+     if (!cap) {
+         next = now;
