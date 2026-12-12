@@ -1,0 +1,24 @@
+diff --git a/runtime/gpu/d3d12.cpp b/runtime/gpu/d3d12.cpp
+index ab38b02..21612d3 100644
+--- a/runtime/gpu/d3d12.cpp
++++ b/runtime/gpu/d3d12.cpp
+@@ -50,6 +50,9 @@ constexpr uint64_t kUploadSize = 64ull << 20;
+ // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
+ constexpr uint64_t kUploadReserve = 8ull << 20;
+ constexpr uint32_t kSrvCount = 3 * 32768;
++// XBE_D3D12_SRV_RESERVE: a draw starting with fewer view slots than this left in the frame's share waits for the GPU
++// and starts the share over, as the upload ring does. A draw takes 4; the margin covers a copy or blit inside it.
++constexpr uint32_t kSrvReserve = 64;
+ constexpr uint32_t kSamplerCount = 2048;
+ constexpr uint32_t kRtvCount = 1024;
+ constexpr uint32_t kDsvCount = 256;
+@@ -2781,6 +2784,9 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+     }
+     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
+     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
++    // the view slots too: wrapping within a frame rewrote the views of draws the GPU had not run yet, so a busy
++    // frame (character select is about 11,800 draws) sampled the last draws' textures on its first ones
++    if (CurrentFrame().srv > kSrvCount / kFrames - kSrvReserve) Submit(true);
+     {
+         PerfScope perf_targets{g_perf.tgt};
+         if (!BindTargets(s)) return SkippedDraw(s, prim, count, "no target");
