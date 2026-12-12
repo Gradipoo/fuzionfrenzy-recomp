@@ -352,6 +352,22 @@ if(EXISTS "${SDK}/runtime/gpu/d3d12.cpp" AND EXISTS "${_srv}")
     endif()
 endif()
 
+# D3D12 draws record views, constants and the pipeline only when they differ
+# from the last draw's. Sumo Balls ran at about 30 fps on the render thread.
+set(_redundant "${REPO}/patches/sdk-d3d12-redundant.patch")
+if(EXISTS "${SDK}/runtime/gpu/d3d12.cpp" AND EXISTS "${_redundant}")
+    file(READ "${SDK}/runtime/gpu/d3d12.cpp" _redundant_src)
+    if(NOT _redundant_src MATCHES "XBE_D3D12_REDUNDANT")
+        xbe_ensure_git()
+        execute_process(COMMAND "${GIT_EXE}" -C "${SDK}" apply --whitespace=nowarn "${_redundant}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "patches/sdk-d3d12-redundant.patch failed (${_rc})")
+        endif()
+        message(STATUS "applied patches/sdk-d3d12-redundant.patch")
+    endif()
+endif()
+
 # Fixed step mixes on the present thread. Play those samples instead of silence.
 set(_fixed_audio "${REPO}/patches/sdk-lockstep-fixed-audio.patch")
 if(EXISTS "${SDK}/runtime/xdk/dsound.cpp" AND EXISTS "${_fixed_audio}")
