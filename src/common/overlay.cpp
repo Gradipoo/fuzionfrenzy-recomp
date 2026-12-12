@@ -5,6 +5,7 @@
 #include "common/overlay.h"
 
 #include "common/cheats.h"
+#include "common/glyphs.h"
 #include "common/input_kbm.h"
 #include "net/port_map.h"
 #include "net/relay_client.h"
@@ -516,13 +517,49 @@ void DrawQuality() {
 // the fixed keyboard-and-mouse bindings (input_kbm.cpp): shown, not edited - the layout is the
 // port's control scheme, not a per-player setting
 void DrawInput() {
-    Row("Move / menus");
-    Note("W A S D moves (left stick); arrow keys are the D-pad.");
-    Row("Camera");
-    Note("Hold the right mouse button and drag, or Q / E to rotate and R / F or the mouse wheel to zoom.");
-    Row("Buttons");
-    Note("Space A, Escape/Backspace B, X X, Y Y, Z / C triggers, 1 / 2 black / white, Enter Start, "
-         "Tab Back, Shift / Ctrl (or middle button) stick clicks.");
+    // each player's prompt style is live and saved with Save; a pinned style is never changed by
+    // what that player last pressed (kbm::KeyboardGlyphs)
+    static const char* const kGlyphNames[] = {"Auto", "Controller", "Keyboard and mouse"};
+    for (int p = 0; p < kbm::kPlayers; p++) {
+        char label[32], id[16];
+        std::snprintf(label, sizeof label, "Player %d prompts", p + 1);
+        std::snprintf(id, sizeof id, "##glyphs%d", p);
+        Row(label);
+        std::atomic_ref<uint32_t> pick(kbm::g_glyphs[p]);
+        int value = int(std::min<uint32_t>(pick.load(std::memory_order_relaxed), kbm::kGlyphsKeys));
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 11.0f);
+        if (ImGui::Combo(id, &value, kGlyphNames, int(std::size(kGlyphNames))))
+            pick.store(uint32_t(value), std::memory_order_relaxed);
+        if (value == kbm::kGlyphsAuto) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(kbm::KeyboardGlyphs(p) ? "keyboard now" : "controller now");
+        }
+    }
+    Row("");
+    Note("Auto follows that player's last input, so only the keyboard's player switches to keyboard prompts on its own. "
+         "A pinned choice stays put.");
+
+    // the controls, drawn the way the keyboard's player sees prompts right now
+    const int kb = kbm::KeyboardPort();
+    const bool keys = kbm::KeyboardGlyphs(kb);
+    using glyphs::Button;
+    static const struct {
+        const char* label;
+        Button button;
+    } kControls[] = {
+        {"Walk", Button::LeftStick},       {"Menu cursor", Button::Dpad},   {"Accept (A)", Button::A},
+        {"Back (B)", Button::B},           {"X", Button::X},                {"Y", Button::Y},
+        {"Left trigger", Button::LeftTrigger}, {"Right trigger", Button::RightTrigger}, {"Black", Button::Black},
+        {"White", Button::White},          {"Start (pause)", Button::Start}, {"Back button", Button::Back},
+        {"Left stick click", Button::LeftClick}, {"Right stick click", Button::RightClick},
+    };
+    for (const auto& control : kControls) {
+        Row(control.label);
+        glyphs::Draw(control.button, keys);
+    }
+    Row("");
+    Note(keys ? "Moving the mouse or turning the wheel steps the menu highlight. Holding a walk key stops that."
+              : "Shown as controller prompts. Pick Keyboard and mouse above to see the keys.");
 }
 
 // The game's own console cheats, as many as have been identified (common/cheats.h). Each one is
@@ -1211,8 +1248,8 @@ void Draw(double fps) {
     if (g_settings_open) io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange;
 
-    // the wheel reaches the keyboard-and-mouse pad as a camera zoom pulse (input_kbm.cpp); while
-    // the settings panel is up it is the panel's, not the game's
+    // the wheel reaches the keyboard-and-mouse pad as menu steps (input_kbm.cpp); while the
+    // settings panel is up it is the panel's, not the game's
 #if !defined(_WIN32)
     // Linux only: on Windows the wheel reaches the pad as WM_MOUSEWHEEL in kbm::Message,
     // and kbm::NoteWheel does not exist there
