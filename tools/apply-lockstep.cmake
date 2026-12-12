@@ -336,6 +336,22 @@ if(EXISTS "${SDK}/runtime/gpu/shaders.cpp" AND EXISTS "${_stage}")
     endif()
 endif()
 
+# D3D12 view slots: a frame that ran out wrapped onto views the GPU had not
+# read yet, so early draws sampled late draws' textures. Windows only uses it.
+set(_srv "${REPO}/patches/sdk-d3d12-srv-ring.patch")
+if(EXISTS "${SDK}/runtime/gpu/d3d12.cpp" AND EXISTS "${_srv}")
+    file(READ "${SDK}/runtime/gpu/d3d12.cpp" _srv_src)
+    if(NOT _srv_src MATCHES "XBE_D3D12_SRV_RESERVE")
+        xbe_ensure_git()
+        execute_process(COMMAND "${GIT_EXE}" -C "${SDK}" apply --whitespace=nowarn "${_srv}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "patches/sdk-d3d12-srv-ring.patch failed (${_rc})")
+        endif()
+        message(STATUS "applied patches/sdk-d3d12-srv-ring.patch")
+    endif()
+endif()
+
 # Fixed step mixes on the present thread. Play those samples instead of silence.
 set(_fixed_audio "${REPO}/patches/sdk-lockstep-fixed-audio.patch")
 if(EXISTS "${SDK}/runtime/xdk/dsound.cpp" AND EXISTS "${_fixed_audio}")
