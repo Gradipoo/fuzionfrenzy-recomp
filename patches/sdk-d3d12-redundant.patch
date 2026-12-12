@@ -1,0 +1,136 @@
+diff --git a/runtime/gpu/d3d12.cpp b/runtime/gpu/d3d12.cpp
+index 56f69a9..62ea30c 100644
+--- a/runtime/gpu/d3d12.cpp
++++ b/runtime/gpu/d3d12.cpp
+@@ -849,6 +849,21 @@ private:
+     bool ramp_dirty_ = false;
+     bool gamma_ = false;
+     Target* bound_rt_ = nullptr;
++    // XBE_D3D12_REDUNDANT: what the last draw recorded on this command list. Sumo Balls draws about 12,000 times a
++    // frame in long runs of one object, and recording the same views, constants and pipeline for each draw held the
++    // render thread near 30 ms. Begin and the full screen passes forget it.
++    ID3D12PipelineState* last_pso_ = nullptr;
++    ID3D12Resource* last_res_[4] = {};
++    D3D12_SHADER_RESOURCE_VIEW_DESC last_sv_[4] = {};
++    uint32_t last_view_slot_ = ~0u, last_samplers_ = ~0u;
++    std::array<std::array<float, 4>, 192> vc_scratch_{}, last_vc_bytes_{};
++    D3D12_GPU_VIRTUAL_ADDRESS last_vc_ = 0, last_dc_ = 0;
++    DrawConstants last_dc_bytes_{};
++    void ForgetBindings() {
++        last_pso_ = nullptr;
++        last_view_slot_ = last_samplers_ = ~0u;
++        last_vc_ = last_dc_ = 0;
++    }
+     Target* bound_ds_ = nullptr;
+     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's copy is drawn
+     Target* draw_ds_ = nullptr;
+@@ -1067,6 +1082,7 @@ void D3D12Backend::Begin() {
+     cl_->SetDescriptorHeaps(2, heaps);
+     cl_->SetGraphicsRootSignature(root_.Get());
+     bound_rt_ = bound_ds_ = nullptr;
++    ForgetBindings();
+ }
+ 
+ void D3D12Backend::Submit(bool wait) {
+@@ -1511,6 +1527,7 @@ uint32_t D3D12Backend::EnsureBlitSamplers() {
+ // the full screen triangle: cb at b0 and b1, views at srv_slot; without a sampler slot EnsureBlitSamplers gives it
+ void D3D12Backend::DrawFullScreen(ID3D12PipelineState* pso, D3D12_GPU_VIRTUAL_ADDRESS cb, uint32_t srv_slot,
+                                   std::optional<uint32_t> sampler_slot) {
++    ForgetBindings();
+     cl_->SetPipelineState(pso);
+     cl_->SetGraphicsRootConstantBufferView(0, cb);
+     cl_->SetGraphicsRootConstantBufferView(1, cb);
+@@ -2396,21 +2413,31 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
+ 
+ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
+                                    GuestExtent size, DrawConstants& c) {
+-    Alloc vc = Upload(sizeof(s.vsc), 256);
+-    std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
+-    Alloc dc = Upload(sizeof(DrawConstants), 256);
++    // built in scratch first: a draw whose constants match the last draw's keeps that upload and its root views
++    vc_scratch_ = s.vsc;
+     FillSurfaceConstants(s, size, sh.prog, c);
+     FillFogConstants(s, sh.prog, c);
+     FillCombinerConstants(s, c);
+-    if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
++    if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc_scratch_.data()), c.ext, bound_rt_, k.blend ? k.src : 1);
+     FillTextureConstants(s, stages, c);
+     if (sh.fixed_transform) {
+         FillTransformConstants(s, size, c);
+         FillLightConstants(s, sh.fk, c);
+     }
+-    std::memcpy(dc.cpu, &c, sizeof(c));
+-    cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
+-    cl_->SetGraphicsRootConstantBufferView(1, dc.gpu);
++    if (!last_vc_ || std::memcmp(&vc_scratch_, &last_vc_bytes_, sizeof(vc_scratch_)) != 0) {
++        Alloc vc = Upload(sizeof(vc_scratch_), 256);
++        std::memcpy(vc.cpu, vc_scratch_.data(), sizeof(vc_scratch_));
++        cl_->SetGraphicsRootConstantBufferView(0, vc.gpu);
++        last_vc_bytes_ = vc_scratch_;
++        last_vc_ = vc.gpu;
++    }
++    if (!last_dc_ || std::memcmp(&c, &last_dc_bytes_, sizeof(c)) != 0) {
++        Alloc dc = Upload(sizeof(DrawConstants), 256);
++        std::memcpy(dc.cpu, &c, sizeof(c));
++        cl_->SetGraphicsRootConstantBufferView(1, dc.gpu);
++        last_dc_bytes_ = c;
++        last_dc_ = dc.gpu;
++    }
+ }
+ 
+ // bytes of level 0 a capture lists for a texture: two DXT1 blocks, one DXT3 or DXT5 block, four 32 bit texels
+@@ -2661,18 +2688,30 @@ void FillUvRectConstants(const State& s, uint32_t prim, uint32_t count, const As
+ 
+ // a stage without a texture gets a null view of its kind; the samplers read the views after
+ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
+-    uint32_t slot = AllocSrvSlots(4);
++    bool same = last_view_slot_ != ~0u;
+     for (int i = 0; i < 4; i++) {
+         D3D12_SHADER_RESOURCE_VIEW_DESC& sv = stages.sv[i];
+         if (!stages.res[i]) {
+             sv.ViewDimension = NullViewDimension(stages.info[i].kind);
+             sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+         }
+-        dev_->CreateShaderResourceView(stages.res[i], &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
++        same = same && stages.res[i] == last_res_[i] && std::memcmp(&sv, &last_sv_[i], sizeof(sv)) == 0;
++    }
++    if (!same) {
++        uint32_t slot = AllocSrvSlots(4);
++        for (int i = 0; i < 4; i++) {
++            dev_->CreateShaderResourceView(stages.res[i], &stages.sv[i], Cpu(srv_heap_.Get(), slot + i, srv_inc_));
++            last_res_[i] = stages.res[i];
++            last_sv_[i] = stages.sv[i];
++        }
++        cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), slot, srv_inc_));
++        last_view_slot_ = slot;
+     }
+-    cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), slot, srv_inc_));
+     uint32_t samplers = EnsureStageSamplers(s, stages, UnitTexcoords(a));
+-    cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
++    if (samplers != last_samplers_) {
++        cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
++        last_samplers_ = samplers;
++    }
+ }
+ 
+ // viewport covers the target, the guest viewport is in the shader; scissor clips to it
+@@ -2828,7 +2867,10 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+         pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+     }
+     if (!pso) return SkippedDraw(s, prim, count, "no pipeline");
+-    cl_->SetPipelineState(pso);
++    if (pso != last_pso_) {
++        cl_->SetPipelineState(pso);
++        last_pso_ = pso;
++    }
+ 
+     // constants
+     GuestExtent size = BoundExtent(bound_rt_ ? s.rt : s.zs);
+@@ -3392,6 +3434,7 @@ bool D3D12Backend::ProbeTarget(Target& t, bool clear) {
+ // triangles reach that pixel at all, what its pixel shader discards (alpha test, alpha kill) left out
+ void D3D12Backend::ProbeCover(const PsoKey& k, const DrawShaders& sh, const Assembled& a, ID3D12PipelineState* pso,
+                               const D3D12_RECT& scissor) {
++    ForgetBindings();
+     uint32_t slot = uint32_t(probes_.size() - 1);
+     PsoKey cover = k;
+     cover.blend = cover.src = cover.dst = cover.op = 0;
