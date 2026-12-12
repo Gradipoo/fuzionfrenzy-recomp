@@ -53,7 +53,7 @@ The older link still joins:
 
 `ff1:<relay-host>:<port>:<32 hex chars>`
 
-The hex is the 16 byte token (128 bits). The host gets Start after Open. The server assigns seats 2, 3, and 4. With `--lockstep` and no `--lockstep-peer`, the game keeps running until the host presses Start. Whoever has joined plays, and empty seats stay disconnected so the title fills them with AI. A guest who has not joined does not enter this match. Play online restarts the same binary with `--lockstep`, and with `FUZION_RELAY_CODE` when a code was pasted. A direct `--lockstep-peer` still uses two-seat UDP.
+The hex is the 16 byte token (128 bits). The host gets Start after Open. The server assigns seats 2, 3, and 4. With `--lockstep` and no `--lockstep-peer`, the game keeps running until the host presses Start. Whoever has joined plays, and empty seats stay disconnected so the title fills them with AI. A guest who has not joined does not enter this match. Play online restarts the same binary with `--lockstep`, and with `FUZION_RELAY_CODE` when a code was pasted. The restarted game opens the F1 panel and joins that code. With no code it sets `FUZION_HOST_ONLINE=1` instead, and the restarted game runs Host online and shows the link to share. A direct `--lockstep-peer` still uses two-seat UDP.
 
 A firewall that blocks outbound UDP still stops the match. Both players still need the same width, height, and ultrawide. When those differ, the panel says the video settings do not match.
 

@@ -659,6 +659,16 @@ int ReadGames(net::RelayClient::Game* out, int cap) {
     }
 }
 
+// null removes the variable. The restarted game inherits the process environment.
+void SetEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
 void ShowFault(const char* status) {
     PublishRelay(status ? status : "The match stopped.", nullptr, nullptr);
     g_fault_panel.store(1, std::memory_order_release);
@@ -1029,7 +1039,8 @@ void DrawInternet() {
     ImGui::BeginDisabled(busy);
     if (!det::LockstepEnabled()) {
         if (ImGui::Button("Play online")) app::PostRelay(6, nullptr, g_link_edit);
-        Note("Restarts the game so both machines share one simulation. Paste a code first to join that game.");
+        Note("Restarts the game and hosts an internet match, then shows the link to send the other player. "
+             "Paste a code or link first to join that game instead.");
     } else if (det::LockstepPeerSet()) {
         Note("A direct peer is set. Lockstep keeps using UDP.");
     } else {
@@ -1077,10 +1088,22 @@ void MaybeJoinCode() {
     if (once) return;
     once = true;
     const char* code = std::getenv("FUZION_RELAY_CODE");
-    if (!code || !code[0]) return;
-    std::snprintf(g_link_edit, sizeof g_link_edit, "%s", code);
+    const bool join = code && code[0];
+    if (join) std::snprintf(g_link_edit, sizeof g_link_edit, "%s", code);
+    const char* host = std::getenv("FUZION_HOST_ONLINE");
+    const bool want_host = host && host[0] && std::strcmp(host, "0") != 0;
+    if (want_host) SetEnv("FUZION_HOST_ONLINE", nullptr);  // a later restart (Start) joins by code instead
+    if (!join && !want_host) return;
     if (!det::LockstepEnabled() || det::LockstepPeerSet()) return;
-    app::PostRelay(2, RelayField(), g_link_edit);
+    // Play online restarted into this process: show the panel so the code or link is on screen
+    g_fault_panel.store(1, std::memory_order_release);
+    if (join) {
+        app::PostRelay(2, RelayField(), g_link_edit);
+    } else {
+        char packed[kRelayAddr + 2];
+        std::snprintf(packed, sizeof packed, "%c", g_link_only ? 'P' : 'H');
+        app::PostRelay(7, packed, g_name_edit);
+    }
 }
 
 void DrawSettings() {
@@ -1185,7 +1208,12 @@ void RelayAction(int action, const char* addr, const char* link) {
     if (action == 3) StartMatch();
     else if (action == 5) StartList(addr);
     else if (action == 6) {
-        if (!app::RestartOnline(link, nullptr)) PublishRelay("Could not restart the game.", nullptr);
+        // no code to join: the restarted game hosts (MaybeJoinCode)
+        SetEnv("FUZION_HOST_ONLINE", link && link[0] ? nullptr : "1");
+        if (!app::RestartOnline(link, nullptr)) {
+            SetEnv("FUZION_HOST_ONLINE", nullptr);
+            PublishRelay("Could not restart the game.", nullptr);
+        }
     } else if (action == 7) {
         bool listed = true;
         if (addr && (addr[0] == 'H' || addr[0] == 'P')) listed = addr[0] == 'H';
@@ -1205,6 +1233,10 @@ void Draw(double fps) {
     // context is worth the two compares: this runs on the render thread
     if (!ImGui::GetCurrentContext()) return;
     if (g_fault_panel.exchange(0, std::memory_order_acq_rel) != 0) {
+        if (!g_settings_open) {
+            SyncDraft();
+            g_settings_focus = true;
+        }
         g_settings_open = true;
         g_settings_up.store(true, std::memory_order_relaxed);
     }
