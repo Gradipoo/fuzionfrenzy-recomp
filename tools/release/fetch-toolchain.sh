@@ -1,7 +1,7 @@
 #!/bin/sh
 # Fetch a player toolchain into <dest>.
 # Host tools: curl, tar, unzip, git, cmake, ninja, and a C++ compiler.
-# Windows only needs curl, tar or unzip, and git. It does not build the prefix.
+# unzip can be replaced by python3 or python (zipfile). Windows only needs curl, tar, unzip or python, and git. It does not build the prefix.
 #
 # Usage: sh tools/release/fetch-toolchain.sh <dest>
 # If dest/bin/cmake and dest/third_party/SDL/CMakeLists.txt already exist, exit 0.
@@ -54,8 +54,31 @@ require_cmd() {
 
 require_cmd curl
 require_cmd tar
-require_cmd unzip
 require_cmd git
+
+# Some Windows runner images ship Git Bash without unzip. Python's zipfile
+# does the same job.
+UNZIP_PY=""
+if ! command -v unzip >/dev/null 2>&1; then
+    if command -v python3 >/dev/null 2>&1; then
+        UNZIP_PY=python3
+    elif command -v python >/dev/null 2>&1; then
+        UNZIP_PY=python
+    else
+        echo "missing host tool: unzip (or python3)" >&2
+        exit 1
+    fi
+fi
+
+# unzip_to <zip> <dir>
+unzip_to() {
+    if [ -z "$UNZIP_PY" ]; then
+        unzip -q "$1" -d "$2"
+    else
+        mkdir -p "$2"
+        "$UNZIP_PY" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"
+    fi
+}
 if [ "$OS" != windows ]; then
     require_cmd cmake
     require_cmd ninja
@@ -88,7 +111,7 @@ fetch_extract() {
     curl -fsSL --retry 3 --retry-delay 2 -o "$WORK/pack" "$url"
     case "$url" in
         *.zip)
-            unzip -q "$WORK/pack" -d "$WORK/src"
+            unzip_to "$WORK/pack" "$WORK/src"
             ;;
         *)
             if ! tar -xf "$WORK/pack" -C "$WORK/src"; then
@@ -216,7 +239,7 @@ install_python() {
             curl -fsSL --retry 3 --retry-delay 2 -o "$WORK/pack" "$PYTHON_WINDOWS_URL"
             rm -rf "$DEST/python"
             mkdir -p "$DEST/python"
-            unzip -q "$WORK/pack" -d "$DEST/python"
+            unzip_to "$WORK/pack" "$DEST/python"
             rm -f "$WORK/pack"
             if [ ! -f "$DEST/python/python.exe" ]; then
                 echo "python embed zip has no python.exe" >&2
