@@ -130,18 +130,26 @@ behind the frames above.
 | --- | --- |
 | `W` `A` `S` `D` | left stick |
 | arrow keys | D-pad |
-| mouse, right button held | right stick |
-| `Q` / `E` | right stick left/right |
-| `R` / `F` | right stick up/down |
-| mouse wheel | right stick up/down, in pulses |
-| space | A |
-| escape, backspace | B |
-| `X` / `Y` | X / Y |
+| mouse movement | D-pad, one press per step (menus) |
+| mouse wheel | D-pad up/down, one press per notch (menus) |
+| left mouse button, space | A |
+| right mouse button, `Q` (backspace also works) | B |
+| `E` / `R` | X / Y |
 | `Z` / `C` | left / right trigger |
 | `1` / `2` | black / white |
-| enter | Start |
+| escape (enter also works) | Start |
 | tab | Back |
 | shift / ctrl, middle mouse | left / right stick click |
+
+The right stick has no binding: this game's camera is not turned by the player. The game has no
+pointer of its own, so the mouse moves the menu highlight rather than clicking an item. Holding a
+walk key stops mouse movement from reaching the D-pad. The cursor shows while the mouse is in use
+and hides after 3 seconds or when the pad is used.
+
+Button prompts: each player can pick Auto, Controller or Keyboard and mouse in the F1 panel's
+Input section (`glyphs_p1` to `glyphs_p4` in `settings.toml`, 0 auto, 1 controller, 2 keyboard).
+Auto follows that player's last input; a pinned choice is never changed by it. The prompts are
+drawn by the overlay; the game's own on-screen button art is unchanged.
 
 Keys are read only while the game window has focus. While the F1 settings panel is up it owns the
 keyboard and the mouse and the game sees neither.
