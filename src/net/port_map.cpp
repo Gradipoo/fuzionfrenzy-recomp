@@ -96,9 +96,11 @@ bool ParsePcpMap(const uint8_t* pkt, int n, const uint8_t nonce[12], uint16_t in
 #if defined(_MSC_VER)
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "shell32.lib")
 #endif
 #include <windows.h>
 #include <iphlpapi.h>
+#include <shellapi.h>
 
 #include <random>
 #else
@@ -133,6 +135,7 @@ constexpr int kLease = 3600;
 constexpr const char* kNoRelay = "Could not start the relay.";
 constexpr const char* kNoPort = "The router did not open the port.";
 constexpr const char* kNoInet = "Internet play is not available.";
+constexpr const char* kNoFirewall = "Windows Firewall would block the other player. Press Host online and allow it.";
 
 // Sockets and processes differ on Windows. A socket is Sock, a process is its pid.
 #if defined(_WIN32)
@@ -1333,6 +1336,81 @@ bool Launch(const char* dir, const char* name, const std::vector<std::string>& a
     return true;
 }
 
+// Runs a command with no window and returns its exit code and output, or false.
+bool RunQuiet(std::wstring cmd, DWORD* code, std::string* out) {
+    HANDLE rd = nullptr, wr = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    if (!ok) {
+        CloseHandle(rd);
+        return false;
+    }
+    char buf[1024];
+    DWORD got = 0;
+    while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) out->append(buf, got);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, 10000);
+    GetExitCodeProcess(pi.hProcess, code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
+}
+
+// Windows Firewall drops unasked inbound UDP to relay_server.exe, so nobody outside can join
+// even with the router port open. Reading the rules needs no rights. Adding one asks once
+// through UAC. False when the rule is missing and the person said no.
+bool AllowRelayInbound(const char* dir) {
+    const std::wstring exe = Wide(dir) + L"\\relay_server.exe";
+    const std::wstring name = L"RingHost relay";
+    DWORD code = 1;
+    std::string out;
+    std::wstring show = L"netsh advfirewall firewall show rule name=\"" + name + L"\" verbose";
+    if (RunQuiet(show, &code, &out) && code == 0) {
+        int n = WideCharToMultiByte(CP_ACP, 0, exe.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string path(size_t(n > 0 ? n - 1 : 0), '\0');
+        if (n > 1) WideCharToMultiByte(CP_ACP, 0, exe.c_str(), -1, path.data(), n, nullptr, nullptr);
+        if (!path.empty() && Lower(out).find(Lower(path)) != std::string::npos) return true;
+    }
+    // Replace a rule left from another install folder, then allow this relay.
+    std::wstring args = L"/c netsh advfirewall firewall delete rule name=\"" + name +
+                        L"\" & netsh advfirewall firewall add rule name=\"" + name +
+                        L"\" dir=in action=allow protocol=UDP profile=any program=\"" + exe + L"\"";
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = args.c_str();
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        std::fprintf(stderr, "port_map: firewall rule not added (%lu)\n", GetLastError());
+        return false;
+    }
+    WaitForSingleObject(sei.hProcess, 60000);
+    DWORD done = 1;
+    GetExitCodeProcess(sei.hProcess, &done);
+    CloseHandle(sei.hProcess);
+    if (done != 0) std::fprintf(stderr, "port_map: firewall rule add exited %lu\n", done);
+    return done == 0;
+}
+
 bool InheritablePipe(HANDLE* read_end, HANDLE* write_end, bool child_reads) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof sa;
@@ -1590,6 +1668,12 @@ bool StartHostedRelay(const char* exe_dir, HostedRelay* out, char* error, int er
         return false;
     }
     StopHostedRelay();
+#if defined(_WIN32)
+    if (!AllowRelayInbound(exe_dir)) {
+        SetErr(error, error_n, kNoFirewall);
+        return false;
+    }
+#endif
     int relay = -1;
     int port = 0;
     char relay_start[80] = {};
