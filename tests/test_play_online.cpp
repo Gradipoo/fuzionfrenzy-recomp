@@ -1,7 +1,9 @@
-// Play online must replace this process with the same binary plus --lockstep.
+// Play online must replace this process with the same binary plus --lockstep and FUZION_LOCKSTEP=1.
 #include "common/play_online.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -45,6 +47,8 @@ int main() {
     Expect(cap.exe == "C:\\Game\\RingHost.exe", "same binary");
     Expect(Has(cap, "RingHost.exe") && Has(cap, "--instance") && Has(cap, "2"), "keeps the current arguments");
     Expect(Has(cap, "--lockstep"), "adds --lockstep");
+    const char* env = std::getenv("FUZION_LOCKSTEP");
+    Expect(env && std::strcmp(env, "1") == 0, "sets FUZION_LOCKSTEP for a host that ignores the flag");
 
     cap = {};
     char flag[] = "--lockstep";
