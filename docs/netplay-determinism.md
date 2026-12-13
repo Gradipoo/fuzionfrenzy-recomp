@@ -30,7 +30,7 @@ The command line wins over the environment variable. `--name value` and `--name=
 | `--lockstep-bind HOST:PORT` | `FUZION_LOCKSTEP_BIND` | Local UDP address. `0.0.0.0` accepts a peer that is not on this machine. |
 | `--lockstep-peer HOST:PORT` | `FUZION_LOCKSTEP_PEER` | The other process. |
 | `--lockstep-seat N` | `FUZION_LOCKSTEP_SEAT` | `1` publishes port 1. `2` publishes port 2. |
-| `--lockstep-delay N` | `FUZION_LOCKSTEP_DELAY` | Frames of input delay. Default 2. Sim frame N runs the samples from frame N minus this. The first frames use an empty pad. |
+| `--lockstep-delay N` | `FUZION_LOCKSTEP_DELAY` | Frames of input delay. Default 2 for a direct peer and 4 for a relay match. Sim frame N runs the samples from frame N minus this. The first frames use an empty pad. |
 | `--lockstep-timeout-ms N` | `FUZION_LOCKSTEP_TIMEOUT_MS` | Give up on a missing sample. Default 5000. |
 | `--lockstep-hello-ms N` | `FUZION_LOCKSTEP_HELLO_MS` | How long to wait for the other process to reach its first poll. Default 180000. |
 

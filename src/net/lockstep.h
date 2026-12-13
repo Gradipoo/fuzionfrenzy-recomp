@@ -4,6 +4,7 @@
 // of 2 waits for the other of seats 1 and 2. Peers of 4 waits for the
 // other three. A mask waits only for its seats. Empty ports stay disconnected.
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -109,10 +110,16 @@ private:
     uint64_t sticky_frame_ = 0;
     uint64_t sticky_local_ = 0;
     uint64_t sticky_remote_ = 0;
-    std::vector<Slot> slots_;
+    // A deque grows without copying the match so far, so a long match never
+    // stalls a frame on one large move.
+    std::deque<Slot> slots_;
+    // Highest frame with a local sample or total. SendState starts here.
+    bool any_local_ = false;
+    uint64_t hi_local_ = 0;
 
     Result FailNow(Fail f, uint64_t frame, uint64_t local, uint64_t remote);
     Slot& At(uint64_t frame);
+    void NoteLocal(uint64_t frame);
     bool SendRaw(const std::vector<uint8_t>& bytes);
     void SendHello();
     void SendState();

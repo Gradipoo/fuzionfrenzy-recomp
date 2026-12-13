@@ -291,6 +291,11 @@ Session::Slot& Session::At(uint64_t frame) {
     return slots_[frame];
 }
 
+void Session::NoteLocal(uint64_t frame) {
+    if (!any_local_ || frame > hi_local_) hi_local_ = frame;
+    any_local_ = true;
+}
+
 bool Session::SendRaw(const std::vector<uint8_t>& bytes) {
     if (!pipe_ || bytes.empty()) return false;
     return pipe_->Send(bytes.data(), int(bytes.size()));
@@ -310,14 +315,10 @@ void Session::SendHello() {
 }
 
 void Session::SendState() {
-    uint64_t hi = 0;
-    bool any = false;
-    for (uint64_t f = 0; f < slots_.size(); f++) {
-        if (!slots_[f].in && !slots_[f].hashed) continue;
-        hi = f;
-        any = true;
-    }
-    if (!any) return;
+    // Only the last kWindow frames go out, so start from the newest one.
+    // A scan from frame 0 grew with the match and cost more every frame.
+    if (!any_local_) return;
+    uint64_t hi = hi_local_;
     uint64_t begin = hi > uint64_t(kWindow - 1) ? hi - uint64_t(kWindow - 1) : 0;
     std::vector<uint64_t> ins;
     std::vector<uint64_t> hashes;
@@ -486,6 +487,7 @@ Result Session::Agree(uint64_t sample_frame, const Report& local) {
     Slot& s = At(sample_frame);
     s.in = true;
     s.report = local;
+    NoteLocal(sample_frame);
     int64_t need = -1;
     if (int(sample_frame) >= cfg_.delay) need = int64_t(sample_frame) - cfg_.delay;
     Result r = Pump(cfg_.timeout_ms, false, need, false, 0);
@@ -500,6 +502,7 @@ Result Session::NoteHash(uint64_t frame, uint64_t total) {
     Slot& s = At(frame);
     s.hashed = true;
     s.hash = total;
+    NoteLocal(frame);
     for (int i = 0; i < 4; i++) {
         if (!s.from[i].hashed || s.from[i].hash == total) continue;
         sticky_ = Fail::Desync;

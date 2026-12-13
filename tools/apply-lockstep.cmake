@@ -397,3 +397,18 @@ if(EXISTS "${SDK}/runtime/app/main_sdl.cpp" AND EXISTS "${_pace_fixed}")
         message(STATUS "applied patches/sdk-pace-fixed.patch")
     endif()
 endif()
+
+# Online play buffers 50 ms of audio before playing and waits 4 frames on a relay peer.
+set(_online_smooth "${REPO}/patches/sdk-online-smooth.patch")
+if(EXISTS "${SDK}/runtime/xdk/dsound.cpp" AND EXISTS "${_online_smooth}")
+    file(READ "${SDK}/runtime/xdk/dsound.cpp" _online_smooth_src)
+    if(NOT _online_smooth_src MATCHES "XBE_ONLINE_SMOOTH")
+        xbe_ensure_git()
+        execute_process(COMMAND "${GIT_EXE}" -C "${SDK}" apply --whitespace=nowarn "${_online_smooth}"
+                        RESULT_VARIABLE _rc)
+        if(NOT _rc EQUAL 0)
+            message(FATAL_ERROR "patches/sdk-online-smooth.patch failed (${_rc})")
+        endif()
+        message(STATUS "applied patches/sdk-online-smooth.patch")
+    endif()
+endif()
