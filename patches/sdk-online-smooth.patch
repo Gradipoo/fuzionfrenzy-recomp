@@ -1,0 +1,81 @@
+diff --git a/runtime/core/determinism.cpp b/runtime/core/determinism.cpp
+index 585cd94..119e43f 100644
+--- a/runtime/core/determinism.cpp
++++ b/runtime/core/determinism.cpp
+@@ -2278,6 +2278,8 @@ bool LockstepPeerSet() { return C().lock_peer && C().lock_peer[0]; }
+ 
+ void LockstepStop(const net::Result& r, uint64_t frame);
+ 
++constexpr int kRelayDelay = 4;
++
+ net::Session& LockstepSession() {
+     static net::Session* s = nullptr;
+     if (!s) {
+@@ -2306,6 +2308,11 @@ net::Session& LockstepSession() {
+             }
+             if (seat >= 1 && seat <= 4) cfg.seat = seat;
+             cfg.mask = uint8_t(net::RelayMask() & 0x0F);
++            // XBE_ONLINE_SMOOTH. A relay hop is usually slower than 2 frames
++            // (33 ms) one way, so every frame waited on the peer: under 60 fps
++            // and short audio. 4 frames covers 67 ms. Both sides take this
++            // default, so the hello still matches. The flag or env still wins.
++            if (!EnvOrOpt("FUZION_LOCKSTEP_DELAY", "lockstep-delay")) cfg.delay = kRelayDelay;
+         }
+         s = new net::Session(cfg);
+         if (relay) s->SetPipe(std::unique_ptr<net::Datagram>(relay.release()));
+diff --git a/runtime/xdk/dsound.cpp b/runtime/xdk/dsound.cpp
+index 65e8672..aad6d1a 100644
+--- a/runtime/xdk/dsound.cpp
++++ b/runtime/xdk/dsound.cpp
+@@ -295,12 +295,49 @@ void FixedPush(const float* in, uint32_t frames) {
+     while (g_fixed_out.size() > kFixedCap) g_fixed_out.pop_front();
+ }
+ 
+-// out is already silence. A short queue leaves the rest silent.
++// XBE_ONLINE_SMOOTH. Online, a present that waits on the peer mixes late. The
++// device used to play what was queued and then silence, every callback, which
++// sounds like crackle. Now playback waits for 50 ms of samples before it starts,
++// and an underrun fades out and waits for 50 ms again. A late frame becomes one
++// short soft gap, or none, instead of a run of clicks.
++constexpr size_t kFixedPrime = size_t(audio::kRate) / 20 * 2;
++constexpr uint32_t kFixedFade = 64;
++bool g_fixed_primed = false;
++bool g_fixed_fade_in = false;
++float g_fixed_last[2] = {};
++
++// out is already silence. A short queue fades the last sample out over the rest.
+ void FixedPull(float* out, uint32_t frames) {
+     std::lock_guard<std::mutex> lock(g_fixed_mu);
+-    size_t n = std::min(g_fixed_out.size(), size_t(frames) * 2);
++    const size_t want = size_t(frames) * 2;
++    if (!g_fixed_primed) {
++        if (g_fixed_out.size() < kFixedPrime) return;
++        g_fixed_primed = true;
++        g_fixed_fade_in = true;
++    }
++    size_t n = std::min(g_fixed_out.size(), want);
+     std::copy(g_fixed_out.begin(), g_fixed_out.begin() + std::ptrdiff_t(n), out);
+     g_fixed_out.erase(g_fixed_out.begin(), g_fixed_out.begin() + std::ptrdiff_t(n));
++    if (g_fixed_fade_in) {
++        g_fixed_fade_in = false;
++        for (uint32_t i = 0; i < kFixedFade && 2 * i + 1 < n; i++) {
++            const float g = float(i + 1) / float(kFixedFade + 1);
++            out[2 * i] *= g;
++            out[2 * i + 1] *= g;
++        }
++    }
++    if (n >= 2) {
++        g_fixed_last[0] = out[n - 2];
++        g_fixed_last[1] = out[n - 1];
++    }
++    if (n == want) return;
++    g_fixed_primed = false;
++    for (uint32_t i = 0; i < kFixedFade && n + 2 * i + 1 < want; i++) {
++        const float g = 1.0f - float(i + 1) / float(kFixedFade + 1);
++        out[n + 2 * i] = g_fixed_last[0] * g;
++        out[n + 2 * i + 1] = g_fixed_last[1] * g;
++    }
++    g_fixed_last[0] = g_fixed_last[1] = 0.0f;
+ }
+ 
+ // clock false: the SDL callback in fixed-step mode. Do not move a voice cursor.
