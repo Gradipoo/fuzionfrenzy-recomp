@@ -1,9 +1,18 @@
-// Play online must replace this process with the same binary plus --lockstep.
+// Play online must replace this process with the same binary plus --lockstep and FUZION_LOCKSTEP=1.
 #include "common/play_online.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 static int g_fails = 0;
 
@@ -33,6 +42,18 @@ static bool Has(const Cap& cap, const char* text) {
     return false;
 }
 
+// The child reads the process environment. On Windows the CRT's getenv copy does not see
+// SetEnvironmentVariableA, so read the process block itself.
+static bool Lockstep() {
+#if defined(_WIN32)
+    char v[8] = {};
+    return GetEnvironmentVariableA("FUZION_LOCKSTEP", v, sizeof v) == 1 && v[0] == '1';
+#else
+    const char* v = std::getenv("FUZION_LOCKSTEP");
+    return v && std::strcmp(v, "1") == 0;
+#endif
+}
+
 int main() {
     char arg0[] = "RingHost.exe";
     char arg1[] = "--instance";
@@ -45,6 +66,7 @@ int main() {
     Expect(cap.exe == "C:\\Game\\RingHost.exe", "same binary");
     Expect(Has(cap, "RingHost.exe") && Has(cap, "--instance") && Has(cap, "2"), "keeps the current arguments");
     Expect(Has(cap, "--lockstep"), "adds --lockstep");
+    Expect(Lockstep(), "sets FUZION_LOCKSTEP for a host that ignores the flag");
 
     cap = {};
     char flag[] = "--lockstep";

@@ -19,13 +19,17 @@ namespace play {
 bool RestartOnline(const char* code, const char* relay, int argc, char** argv, const char* exe, SpawnFn spawn,
                    void* user) {
     // Same environment as the Mac host: the child inherits it from this process.
+    // FUZION_LOCKSTEP as well as --lockstep: the Windows host (wWinMain) never hands
+    // its arguments to det::SetArgs, so there the flag alone is not seen.
 #if defined(_WIN32)
     SetEnvironmentVariableA("FUZION_RELAY_CODE", code && code[0] ? code : nullptr);
     if (relay && relay[0]) SetEnvironmentVariableA("FUZION_RELAY", relay);
+    SetEnvironmentVariableA("FUZION_LOCKSTEP", "1");
 #else
     if (code && code[0]) setenv("FUZION_RELAY_CODE", code, 1);
     else unsetenv("FUZION_RELAY_CODE");
     if (relay && relay[0]) setenv("FUZION_RELAY", relay, 1);
+    setenv("FUZION_LOCKSTEP", "1", 1);
 #endif
     if (!spawn || !exe || !exe[0] || !argv) return false;
 
